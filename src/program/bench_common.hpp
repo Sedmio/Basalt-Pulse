@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
@@ -62,7 +62,7 @@
 #endif
 
 namespace fs = std::filesystem;
-using Clock = std::chrono::steady_clock;
+using Clock = basalt::platform::ElapsedClock;
 using namespace basalt::program;
 
 namespace bench_detail {

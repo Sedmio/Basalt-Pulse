@@ -22,11 +22,11 @@
 
 #include "basalt/core/window_parts.hpp"
 #include "basalt/log_text.hpp"
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 
 namespace basalt::program::serve {
 
-using GapClock = std::chrono::steady_clock;
+using GapClock = basalt::platform::ElapsedClock;
 
 /// Why a decode gap went over the bar.  Fixed names (they are a protocol: XGAP, /metrics); 8..15 reserved.
 enum class GapCause : uint8_t {

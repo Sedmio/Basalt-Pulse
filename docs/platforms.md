@@ -137,6 +137,11 @@ frames decode on the CPU.
 The Linux archive runs under WSL2 on the Windows driver's CUDA libraries (`/usr/lib/wsl/lib`, which forwards to the driver store
 under `/usr/lib/wsl/drivers/`).
 
+- Guest clock synchronization can change the rate of `CLOCK_MONOTONIC`. The engine measures inference intervals with
+  `CLOCK_MONOTONIC_RAW` on Linux where available and uses the standard steady clock on Windows. To cross-check a run,
+  measure the same client interval with `time.clock_gettime(time.CLOCK_MONOTONIC_RAW)` inside WSL2 and
+  `time.perf_counter()` on the Windows host. Compare elapsed times, since each clock has its own origin.
+
 - A Linux NVIDIA driver package inside the distribution (Ubuntu's `libnvidia-compute-*`, which a CUDA meta-package or unattended
   upgrades can pull in) puts its own `libnvidia-ptxjitcompiler.so.1` in `/usr/lib/x86_64-linux-gnu`. `/usr/lib/wsl/lib` has none,
   so the Windows driver's `libcuda` loads that copy, whose version does not match it, and the engine dies at start with `SIGSEGV`

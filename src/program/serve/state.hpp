@@ -24,7 +24,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
@@ -65,7 +65,7 @@
 namespace basalt::program::serve {
 
 namespace cli = basalt::program::cli;
-using Clock = std::chrono::steady_clock;
+using Clock = basalt::platform::ElapsedClock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 

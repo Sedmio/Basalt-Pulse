@@ -21,7 +21,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
@@ -47,7 +47,7 @@ namespace basalt::program::generate {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using Clock = basalt::platform::ElapsedClock;
 namespace cli = basalt::program::cli;
 
 int fatal_start_error(const std::string& text) {

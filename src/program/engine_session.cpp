@@ -1,6 +1,6 @@
 // src/program/engine_session.cpp - see engine_session.hpp.
 #include "basalt/log_text.hpp"
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 #include "basalt/program/engine_session.hpp"
 
 #include <filesystem>
@@ -25,7 +25,7 @@
 namespace basalt::program {
 
 namespace {
-using Clock = std::chrono::steady_clock;
+using Clock = basalt::platform::ElapsedClock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t first) {

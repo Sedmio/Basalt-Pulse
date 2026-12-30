@@ -2,7 +2,7 @@
 // or before the conversation went idle, not before its limit, and from the limit on.
 #include "idle_expiry.hpp"
 
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 
 #include <cstdio>
 
@@ -14,7 +14,7 @@ static int g_fail = 0;
 
 using basalt::program::serve::idle_expired_at;
 using basalt::program::serve::idle_wall_seconds;
-using Clock = std::chrono::steady_clock;
+using Clock = basalt::platform::ElapsedClock;
 using std::chrono::milliseconds;
 using std::chrono::seconds;
 

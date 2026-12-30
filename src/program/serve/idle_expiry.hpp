@@ -5,19 +5,20 @@
 // conversation waits.
 #pragma once
 
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 
 namespace basalt::program::serve {
 
+using IdleTime = platform::ElapsedClock::time_point;
+
 /// Wall seconds from `since` (when the conversation last became idle) to `now`; 0 for a zero `since` (never idle).
-inline double idle_wall_seconds(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point now) {
-    if (since == std::chrono::steady_clock::time_point{}) return 0.0;
+inline double idle_wall_seconds(IdleTime since, IdleTime now) {
+    if (since == IdleTime{}) return 0.0;
     return std::chrono::duration<double>(now - since).count();
 }
 
 /// Whether a conversation idle since `since` has expired at `now` under `limit_s` seconds (0 or less: never).
-inline bool idle_expired_at(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point now,
-                            int limit_s) {
+inline bool idle_expired_at(IdleTime since, IdleTime now, int limit_s) {
     return limit_s > 0 && idle_wall_seconds(since, now) >= limit_s;
 }
 

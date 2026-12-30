@@ -19,7 +19,7 @@
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 
 #include <cstdint>
 #include <string>
@@ -43,7 +43,7 @@ struct SlotTally {
 
 class ConsoleStats {
 public:
-    using Clock = std::chrono::steady_clock;
+    using Clock = basalt::platform::ElapsedClock;
     static constexpr double kEverySeconds = 0.5;
 
     bool on = false;

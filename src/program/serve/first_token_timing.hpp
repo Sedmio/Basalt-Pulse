@@ -1,7 +1,7 @@
 // src/program/serve/first_token_timing.hpp - where one request pass's time to its first token goes, by phase.
 #pragma once
 
-#include "basalt/platform/clock.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 
 #include <array>
 #include <cstdint>
@@ -13,7 +13,7 @@ namespace basalt::program::serve {
 /// Each mark charges the time since the previous mark to one phase, so the phases sum to the total. The clock starts
 /// when the engine takes the request and stops at the first token it writes, from the request's own loop or a slot's.
 struct FirstTokenTiming {
-    using Clock = std::chrono::steady_clock;
+    using Clock = basalt::platform::ElapsedClock;
     enum Phase {
         Wait,         ///< a save the previous request left lands
         Match,        ///< the prompt is matched against the live, slot, parked and stored conversations
