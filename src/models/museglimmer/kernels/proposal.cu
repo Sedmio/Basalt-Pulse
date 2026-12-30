@@ -2,6 +2,7 @@
 // (c) 2026 Kryzern). See THIRD_PARTY_LICENSES. Basalt's fixed tree decides
 // the topology before any random draws, including the width and all prefixes.
 #include "basalt/models/museglimmer/proposal.hpp"
+#include "basalt/models/museglimmer/prose.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/throw.hpp"
@@ -89,7 +90,44 @@ __global__ void propose(const bk::DraftTree* tree, const float* lp, const float*
                         uint64_t start, float beta, SampledTree* out) {
     build_proposals(*tree, lp, pairs, seed, start, beta, *out);
 }
+__global__ void apply_margin(const float* logits, const bk::DraftTree* tree, int32_t* picks,
+                             int rows, int vocab, int ordinary, double log_ratio) {
+    const int row = threadIdx.x;
+    if (row >= rows) return;
+    const int target = picks[row];
+    if (target < 0 || target >= ordinary || target == kCodeFence) return;
+    for (int i = row; i >= 0; i = tree->parent[i]) {
+        const int id = tree->tokens[i];
+        if (id < 0 || id >= ordinary || id == kCodeFence) return;
+        if (!i) break;
+    }
+    const float* values = logits + size_t(row) * vocab;
+    const float best = values[target];
+    if (!isfinite(best)) return;
+    int alternate = -1;
+    float high = -INFINITY;
+    for (int i = row + 1; i < rows; ++i) {
+        if (tree->parent[i] != row) continue;
+        const int id = tree->tokens[i];
+        if (id == target) return;
+        if (id < 0 || id >= ordinary || id == kCodeFence) continue;
+        const float v = values[id];
+        if (isfinite(v) && v > high && double(v) - best >= log_ratio) {
+            alternate = id;
+            high = v;
+        }
+    }
+    if (alternate >= 0) picks[row] = alternate;
+}
 }  // namespace
+
+void near_tie(const float* logits, const kernels::DraftTree* tree, int32_t* picks, int rows, int vocab,
+              int ordinary, double ratio, void* stream) {
+    if (ratio == 1.) return;
+    if (!(ratio > 0. && ratio < 1.) || rows < 1 || rows > kSampleRows || ordinary <= 0 || ordinary > vocab)
+        basalt::throw_invalid("museglimmer: invalid near-tie policy");
+    apply_margin<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, tree, picks, rows, vocab, ordinary, log(ratio));
+}
 
 void sample_tree(const kernels::DraftTree* tree, const float* logprobs, const float* pairs, uint64_t seed,
                  int64_t pos, float temperature, SampledTree* out, void* stream) {

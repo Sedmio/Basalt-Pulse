@@ -153,6 +153,7 @@ struct CommonOptions {
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
     bool reproducible = false;
     std::string spec_oracle;
+    double draft_accept_ratio = model::flag_default::draft_accept_ratio;  ///< 1 keeps the exact target decision
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks

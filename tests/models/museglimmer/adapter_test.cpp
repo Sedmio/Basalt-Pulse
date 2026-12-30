@@ -13,6 +13,11 @@
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
+#include "basalt/models/museglimmer/prose.hpp"
+
+#include <limits>
 
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +43,33 @@ void check(bool ok, const char* what) {
 int main(int argc, char** argv) {
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     check(a != nullptr, "make_adapter() returns an adapter");
+    {
+        program::CommonOptions options;
+        check(options.draft_accept_ratio == 1., "default verification is exact");
+        model::FlagRow row{};
+        row.id = model::Flag::draft_accept_ratio;
+        int cursor = 0, rc = 0;
+        model::FlagArgs args(0, nullptr, cursor);
+        for (double v : {0., -0.5, 1.1, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), 0.6, 1.}) {
+            model::FlagValue value{};
+            value.real = v;
+            rc = 0;
+            check(a->apply_flag(row, value, args, options, rc), "accept-ratio has a handler");
+            if (v > 0. && v <= 1.) check(rc == 0 && options.draft_accept_ratio == v, "valid ratio");
+            else check(rc == 2, "invalid ratio");
+        }
+        int32_t h[] = {200022, 140680, 328, 76976, 200023, 142, 1};
+        check(mg::prose_context(h, 7, 1032, mg::kTokenizerSize), "answer text can opt in");
+        check(!mg::prose_context(h, 7, 200008, mg::kTokenizerSize), "control anchor stays exact");
+        check(!mg::prose_context(h, 7, 12, 1000), "unknown tokenizer stays exact");
+        h[3] = 19669;
+        check(!mg::prose_context(h, 7, 12, mg::kTokenizerSize), "reasoning stays exact");
+        h[3] = 25076;
+        check(!mg::prose_context(h, 7, 12, mg::kTokenizerSize), "tool arguments stay exact");
+        h[3] = 76976;
+        h[5] = 1488;
+        check(!mg::prose_context(h, 7, 12, mg::kTokenizerSize), "code fence stays exact");
+    }
     if (!a) return 1;
     check(std::strcmp(a->arch(), mg::kArch) == 0, "the adapter answers for museglimmer");
     check(std::strcmp(a->pretokenizer().name, "museglimmer") == 0 && a->pretokenizer().ignore_merges,

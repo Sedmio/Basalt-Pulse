@@ -33,9 +33,15 @@ bin/basalt serve muse.basalt --host 127.0.0.1 --port 8874 --kv int8 --max-contex
 
 On a Windows laptop using WSL2, keep the pack on the Linux filesystem if space allows. The server reads embedding rows from that file during generation. Increase the VRAM reservation if the driver reports too little headroom.
 
-With `--spec 16`, the assistant drafts a tree. The target checks either eight or sixteen rows, depending on how much the remaining branches are likely to contribute. Every emitted token still comes from the target. An exact greedy prompt match can supply up to 64 rows. A request to rewrite an existing file can therefore run much faster than a new function or a chat reply.
+With `--spec 16`, the assistant drafts a tree. The target checks either eight or sixteen rows, depending on how much the remaining branches are likely to contribute. The default verifier preserves the target distribution. An exact greedy prompt match can supply up to 64 rows. A request to rewrite an existing file can therefore run much faster than a new function or a chat reply.
 
 `--spec 8` limits both the assistant block and target window. `--spec 0` disables the assistant. The standalone token CLI has a separate generation loop. Measure the server if that is how the model is used. Use `--prompt-cache 0` for independent cold prompts.
+
+### Sampling and optional approximate prose
+
+On an unseeded single-session request with positive temperature, the drafter samples siblings without replacement. The verifier accepts a proposal with probability `min(1, p/q)`. A rejected proposal leaves the positive part of `p - q` for the next sibling. The final choice has the target distribution. Explicit seeds keep the usual reproducible target draws. Greedy generation stays exact by default.
+
+`--draft-accept-ratio 1` is the default. Lowering it can change output. For example, `--draft-accept-ratio 0.8` allows a verified alternative with at least 80% of the target winner’s probability under a unit-temperature softmax. The policy applies only to unconstrained greedy text. It preserves any matching winner and leaves sampled draws, control tokens, grammar, logit bias, scoring and logprob requests alone. On the Glimmer tokenizer the verifier checks the message recipient and protects code fences. Plain text can still contain code or structured data, so keep the default when exact output matters.
 
 ## Longer conversations
 

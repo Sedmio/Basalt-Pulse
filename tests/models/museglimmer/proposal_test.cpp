@@ -88,6 +88,39 @@ void tree_test() {
     std::printf("sampled trees %d, topology and conditional weights passed\n", samples);
 }
 
+void margin_test() {
+    Buffer<bk::DraftTree> shape(1);
+    shape[0].n_nodes = 4;
+    shape[0].parent[1] = shape[0].parent[2] = 0;
+    shape[0].parent[3] = 1;
+    shape[0].tokens[1] = 1;
+    shape[0].tokens[2] = 2;
+    shape[0].tokens[3] = 3;
+    shape.put();
+    Buffer<float> logits(4 * 8);
+    Buffer<int> picks(4);
+    std::fill(logits.host.begin(), logits.host.end(), -30.f);
+    logits[0] = 0.f;
+    logits[1] = -0.8f;
+    logits[2] = -0.2f;
+    logits[8 + 5] = 0.f;
+    logits[8 + 3] = -0.1f;
+    logits.put();
+    for (double ratio : {1., 0.99, 0.85, 0.80, 0.20}) {
+        picks.host = {0, 5, 4, 1};
+        picks.put();
+        mg::near_tie(logits.dev, shape.dev, picks.dev, 4, 8, 5, ratio, nullptr);
+        picks.get();
+        check(picks[0] == (ratio > 0.82 ? 0 : 2), "best eligible alternate");
+        check(picks[1] == 5 && picks[2] == 4 && picks[3] == 1, "protected or childless pick");
+    }
+    picks.host = {0, 5, 4, 1};
+    picks.put();
+    mg::near_tie(logits.dev, shape.dev, picks.dev, 2, 8, 5, 0.80, nullptr);
+    picks.get();
+    check(picks[0] == 0, "inactive children cannot be accepted");
+}
+
 void distribution(int top_k, int children) {
     constexpr int vocab = 128, r = 32, k = 6, rounds = 1536;
     const double target[] = {0.45, 0.28, 0.17, 0.10};
@@ -164,6 +197,7 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     check(bk::sampler_wide_reserve(128, nullptr), "wide sampler allocation failed");
     tree_test();
+    margin_test();
     for (int k : {8, 64, 0}) for (int children : {1, 3}) distribution(k, children);
     return 0;
 }

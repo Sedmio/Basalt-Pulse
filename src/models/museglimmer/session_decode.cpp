@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_decode.cpp - a Muse Glimmer session's decode windows (its own and a batch's) and the sampling
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/models/museglimmer/prose.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -63,7 +64,11 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     const bool sampled = N == r.n_tokens && r.drawn_drafts && r.sampling && r.sampling->draw_drafts &&
                          !r.sampling->greedy && r.sampling->temperature > 0.f && ds_->samples &&
                          ds_->sample_pos == r.pos && ds_->sample_seed == r.sampling->seed;
-    if (N < 2 || (chain && !sampled)) return false;
+    const bool prose = r.draft_accept_ratio < 1. && r.draft_accept_ratio > 0. && N == r.n_tokens && g_.exl3 &&
+                       N <= kSampleRows && r.sampling && r.sampling->greedy && !r.sampling->allow_mask &&
+                       !r.sampling->logit_bias && !draws_.bias() && !r.logits && !r.history_len &&
+                       (int64_t) hist_.size() >= r.pos && prose_context(hist_.data(), r.pos, r.tokens[0], g_.n_vocab);
+    if (N < 2 || (chain && !sampled && !prose)) return false;
     if (sampled && ds_->ids_h[0] != tr.tokens[0]) {
         res = {model::Status::Error, "museglimmer: invalid sampled proposal"};
         return true;
@@ -90,7 +95,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     }
     head_rows_ = N;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots,
-                            sampled ? ds_->samples : nullptr);
+                            sampled ? ds_->samples : nullptr, prose ? r.draft_accept_ratio : 1.);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;

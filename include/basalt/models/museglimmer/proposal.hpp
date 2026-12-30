@@ -22,4 +22,9 @@ struct SampledTree {
 void sample_tree(const kernels::DraftTree* tree, const float* logprobs, const float* pairs, uint64_t seed,
                  int64_t pos, float temperature, SampledTree* out, void* stream);
 
+// Keep the target argmax whenever it is available in the tree. Otherwise
+// consider its best verified child under the explicitly selected ratio.
+void near_tie(const float* logits, const kernels::DraftTree* tree, int32_t* picks, int rows, int vocab,
+              int ordinary, double ratio, void* stream);
+
 }  // namespace basalt::models::museglimmer

@@ -166,6 +166,10 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+    if (d.drawn_drafts && req_sp.greedy && runtime_.o.draft_accept_ratio < 1. && !req_bias_present &&
+        req_logprobs < 0 && !hist_n && req_grammar_text.empty() && (!gguard || !gguard->on()) &&
+        !script_guard.on && !grammar_mutated_ && runtime_.req_imgs.empty() && req_score < 0 && req_ppl < 0)
+        d.draft_accept_ratio = runtime_.o.draft_accept_ratio;
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;

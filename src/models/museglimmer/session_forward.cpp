@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/models/museglimmer/prose.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -558,7 +559,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                             const int32_t* offsets, const SampledTree* samples) {
+                             const int32_t* offsets, const SampledTree* samples, double ratio) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -592,6 +593,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         sp.q_tree_rows = rows;
     }
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    if (ratio < 1.) near_tie(logits_, ds_->tree, pick_, rows, (int) g_.n_vocab, kTextTokens, ratio, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

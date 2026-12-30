@@ -175,6 +175,8 @@
 "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
 "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"
 "                       default and any negative N: sized by the card's free VRAM)\n"
+"  --draft-accept-ratio R  experimental EXL3 prose mode, 0 < R <= 1 (default 1, exact). Below 1 the\n"
+"                       greedy verifier may keep a near-tied draft. This can change the answer.\n"
 "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
 "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
 "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"
