@@ -114,7 +114,8 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
             is_layer_proj_weight(name))
             continue;
-        per_layer[(size_t) l] += core::cuda_malloc_bytes(!g.native && t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
+        if (g.exl3 && in_projection_slab(t)) per_layer[(size_t) l] += projection_bytes(t);
+        else per_layer[(size_t) l] += core::cuda_malloc_bytes(!g.native && t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
     }
     return per_layer;
 }
@@ -137,6 +138,12 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
         w += core::cuda_malloc_bytes(t.bytes);
     }
     if (req.draft && g.draft.layers > 0) w += drafter_card_bytes(pack);
+    if (g.exl3) {
+        // The layout is sized before the mapped subset is chosen. Allow one final page.
+        w += 2 * kMiB;
+        w += core::cuda_malloc_bytes(2ull * g.n_embd * prompt_chunk(g));
+        if (req.draft && g.draft.layers > 0) w += core::cuda_malloc_bytes(2ull * g.n_embd * kRows);
+    }
     w += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     return w;
 }

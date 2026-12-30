@@ -49,6 +49,21 @@
 
 namespace basalt::models::museglimmer {
 
+// End capture even if a product or transfer throws before instantiation.
+template<class Body>
+inline bool capture_pass(core::CapturedGraph& graph, cudaStream_t stream, Body&& body, std::string& err) {
+    if (!graph.begin(stream, err)) return false;
+    try {
+        body();
+    } catch (...) {
+        cudaGraph_t abandoned = nullptr;
+        cudaStreamEndCapture(stream, &abandoned);
+        if (abandoned) cudaGraphDestroy(abandoned);
+        throw;
+    }
+    return graph.end(stream, err);
+}
+
 namespace bk = basalt::kernels;
 namespace wg = basalt::kernels::wgemm;
 
@@ -223,12 +238,13 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    bool probe_plain_rounds() const override { return !g_.exl3 || !m_.has_drafter(); }
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
     int greedy_copy_rows(int match, int rows) const override {
-        if (!g_.exl3 || match < 8) return 0;
+        if (!g_.exl3 || match < 16) return 0;
         if (rows >= kLookupRows) return kLookupRows;
         return rows >= 2 * kRows ? 2 * kRows : 0;
     }
@@ -250,7 +266,7 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them while the session is within the checkpoint lag of `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
     bool disk_identity_extra(std::string& out) const override;
@@ -288,8 +304,8 @@ public:
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs within the checkpoint lag (running_state)
+    int64_t checkpoint_lag_rows() const override { return checkpoint_lag(g_); }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

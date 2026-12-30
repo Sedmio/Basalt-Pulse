@@ -90,7 +90,10 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     partial = tickets = 0;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     if (g.native) {
-        partial = (size_t) kRows * 4 * std::max({E, qd, (int64_t) g.n_ff, (int64_t) g.draft.n_ff});
+        const int64_t widest = std::max({E, qd, (int64_t) g.n_ff, (int64_t) g.draft.n_ff});
+        // The EXL3 decode path also supports wider prompt-lookup windows.
+        // lay_shared adjusts this per-row requirement for the active window.
+        partial = g.exl3 ? exl3_work_floats(g, kRows) : size_t(kRows) * 4 * widest;
         if (g.draft.layers == 0) return;
     }
     wg::Call c[6];
@@ -125,6 +128,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
     dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
     for (const wg::Call& x : dc) {
+        if (g.exl3 && x.fmt != wg::Format::Bf16) continue;
         wg::workspace_need(x, p, t);
         partial = std::max(partial, p);
         tickets = std::max(tickets, t);
@@ -134,6 +138,9 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
 MuseGlimmerModel::MuseGlimmerModel() = default;
 
 MuseGlimmerModel::~MuseGlimmerModel() {
+    for (auto& stage : token_stages_) {
+        if (stage.copied) cudaEventDestroy(stage.copied);
+    }
     if (weight_stream_) cudaStreamDestroy(weight_stream_);
     for (auto event : weight_ready_) if (event) cudaEventDestroy(event);
     for (auto event : weight_free_) if (event) cudaEventDestroy(event);
@@ -248,14 +255,16 @@ const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan&
         if (t.name == "token_embd.weight") host_embedding_bytes_ += t.bytes;
         else host_weight_bytes_ += t.bytes;
     } else {
-        const auto aligned = (t.bytes + 255) & ~uint64_t(255);
-        if (projection_slab_ && aligned <= slab_remaining_ && exl3_type(t.type)) {
+        if (pack_.geo.exl3 && in_projection_slab(t)) {
+            const uint64_t aligned = projection_bytes(t);
+            if (!projection_slab_ || aligned > slab_remaining_) {
+                err = "invalid EXL3 slab extent for " + t.name;
+                return nullptr;
+            }
             dp = projection_slab_;
             projection_slab_ += aligned;
             slab_remaining_ -= aligned;
-        } else {
-            dp = device_buf(t.bytes);
-        }
+        } else dp = device_buf(t.bytes);
         if (!dp) {
             err = "out of device memory loading " + t.name;
             return nullptr;
@@ -275,7 +284,8 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     // A GGUF base can carry the release drafter's NVFP4 planes and per-tensor scales.
     const bool draft = name.starts_with("dflash.");
     if (pack_.geo.exl3) {
-        if (!t || !exl3_type(t->type) || K % 128 || t->bytes != exl3_bytes(t->type, (int) K, (int) rows) ||
+        if (!t || !exl3_type(t->type) || K % 128 || (rows % 128 && name != "output") ||
+            t->bytes != exl3_bytes(t->type, (int) K, (int) rows) ||
             t->shape.size() != 2 || t->shape[0] != (uint64_t) K || t->shape[1] != (uint64_t) rows) {
             err = "invalid dense EXL3 matrix " + name;
             return false;
@@ -315,6 +325,8 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.K = K;
     m.type = t->type;
     if (host && pack_.geo.native) mapped_copies_.push_back({&m, host_bufs_.back(), t->bytes});
+    if (m.exl3())
+        reorder_.push_back({m.w, host ? host_bufs_.back() : nullptr, t->type, (int) K, (int) rows});
     if (m.native()) return true;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
@@ -421,12 +433,15 @@ namespace {
 uint64_t place_native(const Pack& pack, bool draft, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
                       std::set<std::string>* mapped) {
     if (!pack.geo.native || free <= need) return 0;
-    need += std::min<uint64_t>(128 * kMiB, free - need);
+    // Keep an extra loading margin only when a useful device working set remains.
+    need += std::min<uint64_t>(128 * kMiB, (free - need) / 4);
     uint64_t pinned = 0;
     const auto take = [&](const TensorRef& t) {
         if (weights <= free - need || t.bytes > budget - pinned) return;
+        const uint64_t device = pack.geo.exl3 && in_projection_slab(t) ? projection_bytes(t) : core::cuda_malloc_bytes(t.bytes);
+        if (device > weights) return;
         pinned += t.bytes;
-        weights -= core::cuda_malloc_bytes(t.bytes);
+        weights -= device;
         if (mapped) mapped->insert(t.name);
     };
     if (!pack.geo.exl3) {
@@ -437,12 +452,18 @@ uint64_t place_native(const Pack& pack, bool draft, uint64_t free, uint64_t need
             if (const auto* t = pack.find(name); t && t->bytes == (uint64_t) pack.geo.n_vocab * 256 * 2) take(*t);
     }
     if (pack.geo.exl3) {
-        // Keep a layer's early projections resident while its last projection uploads.
-        // Spread uploads over the forward pass, starting with even layers.
-        for (int i = 0; i < pack.geo.n_layers; ++i) {
-            const int l = (i * 2) % pack.geo.n_layers + (i * 2) / pack.geo.n_layers;
-            if (const auto* t = pack.find("blk." + std::to_string(l) + ".ffn_down.weight"))
-                if (exl3_type(t->type) && t->bytes == exl3_bytes(t->type, pack.geo.n_ff, pack.geo.n_embd)) take(*t);
+        // A two-buffer pipeline can hide the copy for layer i+2 behind
+        // layers i and i+1. Distribute copies over the network instead of
+        // putting a cluster of the smallest matrices at the end of each pass.
+        // Delay unusually large matrices so both staging buffers stay small.
+        for (int band = 0; band < 2; ++band) {
+            for (int phase : {2, 1, 0}) {
+                for (int l = phase; l < pack.geo.n_layers; l += 3) {
+                    const auto* t = pack.find("blk." + std::to_string(l) + ".ffn_down.weight");
+                    if (!t || !exl3_type(t->type) || (t->type > 164) != band) continue;
+                    if (t->bytes == exl3_bytes(t->type, pack.geo.n_ff, pack.geo.n_embd)) take(*t);
+                }
+            }
         }
     }
     for (const auto& [name, t] : pack.tensors) {
@@ -582,6 +603,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
+    if (g.exl3) {
+        uint64_t bytes = 0;
+        for (const auto& [name, t] : pack_.tensors) {
+            if (!in_projection_slab(t) || mapped_.count(name)) continue;
+            if (name.starts_with("dflash.") && !(req.draft && g.draft.layers)) continue;
+            if (t.bytes > placement.gpu_weights || projection_bytes(t) > placement.gpu_weights - bytes)
+                return fail("invalid EXL3 slab size");
+            bytes += projection_bytes(t);
+        }
+        projection_slab_ = bytes ? static_cast<uint8_t*>(device_buf(bytes)) : nullptr;
+        slab_remaining_ = bytes;
+        if (bytes && !projection_slab_) return fail("cannot allocate resident EXL3 projections");
+    }
     if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err)) return fail(err);
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
@@ -673,19 +707,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
             LayerSlab slab;
-            if (g.exl3) {
-                size_t bytes = 0;
-                for (const char* proj : {"attn_q", "attn_gate", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"}) {
-                    const auto* t = pack_.find(b + proj + ".weight");
-                    if (t && !mapped_.count(t->name)) bytes += (t->bytes + 255) & ~uint64_t(255);
-                }
-                projection_slab_ = bytes ? static_cast<uint8_t*>(device_buf(bytes)) : nullptr;
-                slab_remaining_ = bytes;
-                if (bytes && !projection_slab_) {
-                    err = "cannot allocate dense EXL3 layer " + std::to_string(l);
-                    return false;
-                }
-            }
             if (g.native) {
                 if (!mat(b + "attn_q", qd, E, layer_reads, layer_file, w.q, err) || !mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.attn_gate, err) ||
                     !mat(b + "attn_k", kd, E, layer_reads, layer_file, w.k, err) || !mat(b + "attn_v", kd, E, layer_reads, layer_file, w.v, err))
@@ -695,7 +716,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                     !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
                     !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
                     return false;
-                projection_slab_ = nullptr;
             } else if (pack_.mx8) {
                 if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
                     !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
@@ -808,6 +828,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     if (!place_layers(card_reads)) return fail(err);
+    if (g.exl3 && slab_remaining_) return fail("unused EXL3 slab data");
+    projection_slab_ = nullptr;
     size_t free_b = 0, total_b = 0;
     const auto measure = [&]() -> model::Result {
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
@@ -913,6 +935,34 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const int cards = cut_.cards();
+    if (!reorder_.empty()) {
+        const auto size = [](const Exl3Reorder& r) {
+            return uint64_t(r.k) * exl3_padded(r.rows) * (r.type - 160) / 16;
+        };
+        uint64_t bytes = 0;
+        for (const auto& r : reorder_) {
+            const uint64_t stripe = uint64_t(r.k / 16) * (exl3_padded(r.rows) / 32) * 8;
+            bytes = std::max(bytes, std::max(stripe, std::min<uint64_t>(size(r), 32 * kMiB)));
+        }
+        const size_t mark = dev_.size();
+        void* block = device_buf(bytes);
+        if (!block) return {model::Status::Error, "museglimmer: cannot allocate EXL3 tile scratch"};
+        for (const auto& r : reorder_) {
+            if (size(r) > bytes) {
+                exl3_reorder_bounded(r.type, const_cast<uint8_t*>(r.src), r.k, r.rows, block, bytes, nullptr);
+                if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess)
+                    return {model::Status::Error, "museglimmer: EXL3 stripe transpose failed"};
+                continue;
+            }
+            exl3_pair_tiles(r.type, r.src, block, r.k, r.rows, nullptr);
+            void* dst = r.host ? r.host : const_cast<uint8_t*>(r.src);
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaMemcpy(dst, block, size(r), r.host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: EXL3 tile transpose failed"};
+        }
+        release_dev_from(mark);
+        reorder_.clear();
+    }
     const bool cache = cards == 1 && geo().native && req.sessions <= 1 && !mapped_copies_.empty();
     if (cache && mapped_copies_.front().mat == &embd_)
         std::rotate(mapped_copies_.begin(), mapped_copies_.begin() + 1, mapped_copies_.end());
@@ -952,11 +1002,32 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t keep = one_conv(0) + floor_extras_[0] + uncounted;
         void* transfer = nullptr;
         if (geo().exl3) {
-            std::stable_partition(mapped_copies_.begin(), mapped_copies_.end(), [&](const VisionCopy& c) {
-                for (size_t i = 0; i < layers_.size(); i += 2)
-                    if (&layers_[i].down == c.mat) return false;
-                return true;
-            });
+            // Promote the most closely spaced copies first, keeping the
+            // remaining staged projections well separated even when the
+            // available cache varies. Also prefer a resident first layer.
+            const auto index_of = [&](const VisionCopy& c) {
+                for (int i = 0; i < (int) layers_.size(); ++i)
+                    if (&layers_[i].down == c.mat) return i;
+                return -1;
+            };
+            std::vector<int> active;
+            for (const auto& c : mapped_copies_) active.push_back(index_of(c));
+            for (size_t h = 0; h < active.size(); ++h) {
+                int best = 0;
+                size_t at = h;
+                for (size_t i = h; i < active.size(); ++i) {
+                    const int layer = active[i];
+                    int left = -1, right = (int) layers_.size() + 1;
+                    for (size_t j = h; j < active.size(); ++j) {
+                        if (active[j] < layer) left = std::max(left, active[j]);
+                        if (active[j] > layer) right = std::min(right, active[j]);
+                    }
+                    const int cost = layer < 0 ? -1 : (layer - left) * (right - layer);
+                    if (i == h || cost < best) best = cost, at = i;
+                }
+                std::swap(active[h], active[at]);
+                std::swap(mapped_copies_[h], mapped_copies_[at]);
+            }
             uint64_t bytes = 0;
             for (const auto& c : mapped_copies_) bytes = std::max(bytes, c.bytes);
             for (auto& slot : transfer_slots_) {
@@ -971,7 +1042,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         size_t count = 0;
         struct ExtraCached {
             Mat* mat;
-            const void* host;
+            const uint8_t* device_alias;
             void* dst;
             uint64_t bytes;
         };
@@ -984,9 +1055,9 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                     if (room >= keep) {
                         if (core::device_copy(dst, c.host, c.bytes, cudaMemcpyHostToDevice) != cudaSuccess)
                             return {model::Status::Error, "museglimmer: cannot cache a mapped weight"};
+                        extra_cached.push_back({c.mat, c.mat->w, dst, c.bytes});
                         c.mat->w = dst;
                         cached += c.bytes;
-                        extra_cached.push_back({c.mat, c.host, dst, c.bytes});
                         room = pool_room();
                         continue;
                     }
@@ -1006,7 +1077,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         while (!extra_cached.empty() && pool_room(0) < keep && !dev_.empty() && dev_.back().second == extra_cached.back().dst) {
             const ExtraCached back = extra_cached.back();
             extra_cached.pop_back();
-            back.mat->w = static_cast<uint8_t*>(const_cast<void*>(back.host));
+            back.mat->w = back.device_alias;
             cudaFree(back.dst);
             dev_.pop_back();
             cached -= back.bytes;
@@ -1030,6 +1101,21 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 }
             }
         }
+        // Optional promotion is now final. A staged source and its device alias die together.
+        if (geo().exl3) {
+            for (const auto& c : mapped_copies_) {
+                const auto hit = std::find_if(extra_cached.begin(), extra_cached.end(),
+                    [&](const ExtraCached& item) { return item.mat == c.mat; });
+                if (hit == extra_cached.end()) continue;
+                auto host = std::find(host_bufs_.begin(), host_bufs_.end(), c.host);
+                if (host == host_bufs_.end() || cudaFreeHost(*host) != cudaSuccess)
+                    return {model::Status::Error, "museglimmer: cannot release promoted projection"};
+                host_bufs_.erase(host);
+            }
+            mapped_copies_.clear();
+            weight_bytes_ += cached;
+            host_weight_bytes_ -= cached;
+        }
         if (evicted)
             basalt::log::info("basalt museglimmer", "GGUF: released %zu cached %s back to mapped RAM to preserve KV room",
                               evicted, evicted == 1 ? "matrix" : "matrices");
@@ -1038,7 +1124,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             if (w.q.transfer || w.attn_gate.transfer || w.k.transfer || w.v.transfer ||
                 w.o.transfer || w.gate.transfer || w.up.transfer) upload_slots_ = 0;
         basalt::log::info("basalt museglimmer", "%s text: %.2f GiB on device including %llu MiB cached, %llu MiB (%zu %s) over PCIe", geo().exl3 ? "EXL3" : "GGUF",
-                          (double) (weight_bytes_ + cached) / (double) kGiB, (unsigned long long) (cached >> 20),
+                          (double) (weight_bytes_ + (geo().exl3 ? 0 : cached)) / (double) kGiB, (unsigned long long) (cached >> 20),
                           (unsigned long long) (remaining >> 20), count, count == 1 ? "matrix" : "matrices");
     }
     std::vector<core::KvFloorCheck> floors;
@@ -1260,8 +1346,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
 uint64_t drafter_card_bytes(const Pack& pack) {
     uint64_t n = 0;
-    for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("dflash.")) continue;
+        if (pack.geo.exl3 && in_projection_slab(t)) n += projection_bytes(t);
+        else n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    }
     return n;
 }
 

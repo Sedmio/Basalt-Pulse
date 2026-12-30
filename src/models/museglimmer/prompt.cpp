@@ -88,7 +88,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
     } else if (g.native) {
-        gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
+        gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F);
+        // swiglu_scaled reads and overwrites just its own gate element with identical row strides.
+        hidden_ = g.exl3 ? gate_ : c.take<float>(C * F);
         q8_ = c.take<uint8_t>(g.exl3 ? 2 * C * std::max({F, E, qd}) : prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
     } else if (!has_stq && prompt_i8()) {
@@ -365,6 +367,7 @@ void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* op
 
 const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
+    if (tokens && m_->geo().exl3) m_->stage_token_rows(tokens, rows, st);
     if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
     const size_t bytes = (size_t) rows * sizeof(*io_h_);
@@ -639,6 +642,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
     };
     constexpr int kSlice = 2;
+    DownUploads uploads(m, st, l0, l1 - int(cut_last));
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
@@ -749,7 +753,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mul(w.gate, tmp_, gate_, F);
             mul(w.up, tmp_, up_, F);
             bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, rows, F, F, st);
-            mul(w.down, hidden_, mlp_, E);
+            mul(uploads.down(w), hidden_, mlp_, E);
+            uploads.consumed(w);
         } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);

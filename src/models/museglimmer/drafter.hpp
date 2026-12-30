@@ -79,6 +79,24 @@ constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::Dra
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
 constexpr float kTreeTemp = 1.0f / 0.6f;
 
+// The dense kernels process groups of eight. Each node advances generation
+// only if the entire path to it is correct. Keep the second group when it
+// contributes enough expected tokens to pay for the extra work.
+inline int exl3_tree_rows(const kernels::DraftTree& tree, int available) {
+    constexpr int full = 16, group = 8;
+    constexpr float min_extra = 1.15f;
+    if (available != full) return available;
+    float reach[full] = {1.f};
+    float extra = 0.f;
+    for (int i = 1; i < full; ++i) {
+        const int parent = tree.parent[i];
+        if (parent < 0 || parent >= i) return 1;
+        reach[i] = reach[parent] * tree.edge_p[i];
+        if (i >= group) extra += reach[i];
+    }
+    return extra < min_extra ? group : full;
+}
+
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
     int64_t cells = 0;

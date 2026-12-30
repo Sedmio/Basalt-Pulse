@@ -30,10 +30,36 @@ Mat MuseGlimmerModel::ready_down(const LayerWeights& w, int slot, cudaStream_t c
     return m;
 }
 
+DownUploads::DownUploads(const MuseGlimmerModel& m, cudaStream_t st, int first, int end)
+    : m_(m), st_(st), next_(first), end_(end), slots_(m.upload_slots()) {
+    for (int i = 0; i < slots_; ++i) queue(i);
+}
+
+void DownUploads::queue(int slot) {
+    while (next_ < end_) {
+        const auto& w = m_.layer(next_++);
+        if (w.down.transfer) {
+            m_.prefetch_down(w, slot, st_);
+            break;
+        }
+    }
+}
+
+Mat DownUploads::down(const LayerWeights& w) const {
+    return slots_ && w.down.transfer ? m_.ready_down(w, slot_, st_) : w.down;
+}
+
+void DownUploads::consumed(const LayerWeights& w) {
+    if (!slots_ || !w.down.transfer) return;
+    queue(slot_);
+    slot_ = (slot_ + 1) % slots_;
+}
+
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`).
 void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v) {
+    if (g_.exl3) m_.stage_token_rows(tokens, rows, stream_);
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
@@ -54,7 +80,7 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree, int64_t remaining) {
+                      bool tree, int64_t remaining) try {
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -67,16 +93,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     if (m_.cut().split()) {
         // A rejection can rewind the next window. Only trust the prefix before its first write.
         mirrored_ = std::min(mirrored_, min_pos);
-        try {
-            const bool share = !tree && !positions && !view_ && head > 0 &&
-                               share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
-            if (!split_window(rows, head, logits_, key, err, tree, dma_prefix, share) || !check(err)) return false;
-            if (share) mirrored_ = pos0 + rows;
-            return true;
-        } catch (const std::exception& e) {
-            err = e.what();
-            return false;
-        }
+        const bool share = !tree && !positions && !view_ && head > 0 &&
+                           share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
+        if (!split_window(rows, head, logits_, key, err, tree, dma_prefix, share) || !check(err)) return false;
+        if (share) mirrored_ = pos0 + rows;
+        return true;
     }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -102,11 +123,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         }
     }
     core::CapturedGraph gr;
-    bool ok = gr.begin(stream_, err);
-    if (ok) {
-        body(rows, head, logits_, tree, dma_prefix);
-        ok = gr.end(stream_, err) && gr.launch(stream_, err);
-    }
+    const bool ok = capture_pass(gr, stream_, [&] { body(rows, head, logits_, tree, dma_prefix); }, err) &&
+                    gr.launch(stream_, err);
     if (ok) {
         graphs_.emplace(key, std::move(gr));
         return check(err);
@@ -122,6 +140,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         body(rows, head, logits_, tree, dma_prefix);
         return check(err);
     }
+    return false;
+} catch (const std::exception& e) {
+    err = e.what();
     return false;
 }
 
@@ -232,8 +253,13 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    if (g_.exl3) {
+        exl3_dense(hm.type, hm.w, x.act, true, logits, g_.n_vocab, head, E, g_.n_vocab,
+                   x.ws.partial, stream_, g_.out_mult, g_.softcap);
+    } else {
+        product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+        softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    }
 }
 
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
@@ -331,24 +357,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
         }
     }
-    // Queue mapped down projections in layer order. A slot may be refilled
-    // only after its preceding product has finished reading the buffer.
-    const int slots = m_.upload_slots();
-    int next_upload = l0, slot = 0;
-    const auto schedule = [&](int dst) {
-        while (next_upload < l1) {
-            const auto& w = m_.layer(next_upload++);
-            if (w.down.transfer) {
-                m_.prefetch_down(w, dst, st);
-                break;
-            }
-        }
-    };
-    for (int i = 0; i < slots; ++i) schedule(i);
+    DownUploads uploads(m_, st, l0, l1);
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        const bool prefetched = slots && w.down.transfer;
         Prep p;
         p.q = x.qg;
         float* gate = x.qg + qd;
@@ -356,10 +368,17 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             gate = x.qg + qd * rows;
             float* k = gate + qd * rows;
             float* v = k + kd * rows;
-            native_product(w.q, x.act, x.qg, rows, x.ws, st);
-            native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
-            native_product(w.k, x.act, k, rows, x.ws, st);
-            native_product(w.v, x.act, v, rows, x.ws, st);
+            if (g_.exl3 && rows <= 16 && qd % 128 == 0 && kd % 128 == 0 &&
+                w.q.type == w.attn_gate.type && w.q.type == w.k.type && w.q.type == w.v.type &&
+                !w.q.transfer && !w.attn_gate.transfer && !w.k.transfer && !w.v.transfer) {
+                exl3_qgkv(w.q.type, w.q.w, w.attn_gate.w, w.k.w, w.v.w, x.act, x.qg,
+                          rows, E, qd, kd, x.ws.partial, st);
+            } else {
+                native_product(w.q, x.act, x.qg, rows, x.ws, st);
+                native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
+                native_product(w.k, x.act, k, rows, x.ws, st);
+                native_product(w.v, x.act, v, rows, x.ws, st);
+            }
             p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
         } else {
             if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
@@ -458,11 +477,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else if (g_.native) {
             native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
-            product(x, prefetched ? m_.ready_down(w, slot, st) : w.down, x.mlp, E, rows, x.act_h, st);
-            if (prefetched) {
-                schedule(slot);
-                slot = (slot + 1) % slots;
-            }
+            product(x, uploads.down(w), x.mlp, E, rows, x.act_h, st);
+            uploads.consumed(w);
         } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;

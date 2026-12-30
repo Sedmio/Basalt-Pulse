@@ -322,6 +322,8 @@ public:
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
+    /// Whether a solo draft policy should occasionally measure plain one-token rounds.
+    virtual bool probe_plain_rounds() const { return true; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
     /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
     /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.

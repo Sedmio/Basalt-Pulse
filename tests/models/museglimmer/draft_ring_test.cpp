@@ -75,6 +75,31 @@ struct Ring {
 }  // namespace
 
 int main() {
+    {
+        basalt::kernels::DraftTree tree{};
+        tree.n_nodes = 16;
+        for (int i = 1; i < 16; ++i) {
+            tree.parent[i] = i - 1;
+            tree.edge_p[i] = 0.99f;
+        }
+        check(exl3_tree_rows(tree, 16) == 16, "confident chain keeps both groups");
+        check(exl3_tree_rows(tree, 7) == 7, "short final window stays within its budget");
+        tree.edge_p[1] = 0.01f;
+        check(exl3_tree_rows(tree, 16) == 8, "weak first edge discounts all descendants");
+        tree.parent[8] = 0;
+        check(exl3_tree_rows(tree, 16) == 16, "independent branch can justify the second group");
+        tree.parent[8] = 8;
+        check(exl3_tree_rows(tree, 16) == 1, "invalid parent keeps only the anchor");
+    }
+    {
+        Geometry g;
+        g.window = 2048;
+        check(ring_cells(g) == 6144 && checkpoint_lag(g) == kChunk, "standard prompt history unchanged");
+        g.exl3 = g.native = true;
+        check(ring_cells(g) == 2400 && checkpoint_lag(g) == prompt_chunk(g), "EXL3 grid and saved history");
+        check(ring_cells(g) - g.window >= checkpoint_lag(g) + kBatchRows, "room for rejected proposals");
+        check(ring_cells(g) % 32 == 0 && ring_cells(g) % 48 == 0, "attention tile alignment");
+    }
     constexpr int64_t kWindow = 2048, kCells = kWindow + kBatchRows;
     {
         Ring r(kCells);
