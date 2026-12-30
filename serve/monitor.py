@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from functools import partial
 
 RECORDS = 100                  # requests kept in memory, per model
 CHARS = 131072                 # per field (input, output, reasoning, response, each tool call's arguments)
@@ -19,6 +20,22 @@ TOOL_PARAMS = 64               # parameters kept per tool
 TOOL_TEXT = 240                # characters of a tool's or parameter's description, one line
 TOOL_PREVIEW = 2048           # last characters of an unfinished call, on a live detail poll only
 TOOL_CALLS = 64                # tool calls kept per request
+
+
+def _interval_timer(clocks=time):
+    """Match the engine's clock when guest time synchronization adjusts the ordinary counter."""
+    raw = getattr(clocks, "CLOCK_MONOTONIC_RAW", None)
+    if raw is not None:
+        try:
+            clocks.clock_gettime(raw)
+        except OSError:
+            pass
+        else:
+            return partial(clocks.clock_gettime, raw)
+    return clocks.perf_counter
+
+
+_elapsed = _interval_timer()
 
 
 def _truncate(value: str) -> tuple[str, bool]:
@@ -150,7 +167,7 @@ class Monitor:
                   "tool_calls": [], "tool_calls_truncated": False, "_slots": {},
                   "error": None, "http_status": None, "usage": {}, "timings": {},
                   "wallclock_s": None, "first_token_s": None,
-                  "_clock": time.perf_counter(), "_cleared": False,
+                  "_clock": _elapsed(), "_cleared": False,
                   "_bufs": {"output": _TextBuf(), "reasoning": _TextBuf(), "calls": []}}
         with self.lock:
             self.records.append(record)
@@ -226,7 +243,7 @@ class Monitor:
                 self.records.remove(record)
             if record["finished_at"] is None:
                 record["finished_at"] = time.time()
-                record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
+                record["wallclock_s"] = round(_elapsed() - record["_clock"], 3)
                 if record["http_status"] is None and record["state"] != "error":
                     record["http_status"] = 200          # a stream that did not fail never goes through _json
                 if record["state"] != "error":
@@ -346,7 +363,7 @@ class Monitor:
             if timings:
                 record["timings"] = dict(timings) if isinstance(timings, dict) else timings
             if record["first_token_s"] is None and (content or reasoning or calls):
-                record["first_token_s"] = round(time.perf_counter() - record["_clock"], 3)
+                record["first_token_s"] = round(_elapsed() - record["_clock"], 3)
                 record["state"] = "generating"
 
     def json(self, code: int, obj) -> None:

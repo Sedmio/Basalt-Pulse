@@ -4,7 +4,10 @@ import unittest
 import urllib.error
 import urllib.request
 
-from serve.monitor import CHARS, Monitor, clear, gather
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from serve.monitor import CHARS, Monitor, _interval_timer, clear, gather
 
 
 class _Svc:
@@ -25,6 +28,24 @@ def _monitor():
 
 
 class MonitorTest(unittest.TestCase):
+    def test_interval_timer_uses_the_raw_source_when_supported(self):
+        clocks = SimpleNamespace(perf_counter=lambda: 0.9)
+        self.assertEqual(_interval_timer(clocks)(), 0.9)
+        clocks.CLOCK_MONOTONIC_RAW = 4
+        clocks.clock_gettime = lambda source: 1.0 if source == 4 else 0.9
+        self.assertEqual(_interval_timer(clocks)(), 1.0)
+        with patch.object(clocks, "clock_gettime", side_effect=OSError):
+            self.assertEqual(_interval_timer(clocks)(), 0.9)
+
+    def test_request_intervals_use_one_clock(self):
+        mon = _monitor()
+        with patch("serve.monitor._elapsed", side_effect=[1000.0, 1000.125, 1001.5]):
+            rec = mon.begin("/v1/chat/completions", {"stream": True, "messages": []})
+            list(mon.capture(iter([{"choices": [{"delta": {"content": "hi"}}]}]), "openai"))
+            mon.finish()
+        self.assertEqual(rec["first_token_s"], 0.125)
+        self.assertEqual(rec["wallclock_s"], 1.5)
+
     def test_without_a_request_it_is_transparent(self):
         mon = _monitor()                                # no begin() on this thread: nothing to record into
         self.assertEqual(list(mon.capture(iter([{"choices": [{"delta": {"content": "hi"}}]}]), "openai")),
