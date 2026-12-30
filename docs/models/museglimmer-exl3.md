@@ -4,10 +4,11 @@ This experimental build runs the text side of Muse Glimmer 1.5 30B on a single A
 
 ~~~sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=museglimmer -DBASALT_BUILD_BENCH=ON -DBUILD_TESTING=ON
-cmake --build build --target basalt basalt-bench museglimmer_exl3_test museglimmer_draft_ring_test museglimmer_kv_nvfp4_parity spec_tests
+cmake --build build --target basalt basalt-bench museglimmer_exl3_test museglimmer_draft_ring_test museglimmer_kv_nvfp4_parity museglimmer_proposal_test sampler_parity sampler_rows_wide_parity spec_tests
 build/museglimmer_exl3_test
 build/museglimmer_draft_ring_test
 build/museglimmer_kv_nvfp4_parity
+ctest --test-dir build -R '^(museglimmer_proposals|sampler_parity|sampler_drawn_parity|sampler_rows_wide_parity)$' --output-on-failure
 build/spec_tests
 ~~~
 
@@ -37,6 +38,18 @@ With `--spec 16`, the assistant drafts a tree. The target checks either eight or
 
 `--spec 8` limits both the assistant block and target window. `--spec 0` disables the assistant. The standalone token CLI has a separate generation loop. Measure the server if that is how the model is used. Use `--prompt-cache 0` for independent cold prompts.
 
+### Measuring a reply
+
+Report the GPU, enforced power limit, context, KV format, prompt caching and sampling settings. Divide total generated tokens by total generation time. For end-to-end throughput, use the time from submitting the request to receiving the last chunk. A chat template can generate private reasoning before the first visible text. Count the visible text separately when measuring the experience in a chat client.
+
+The raw completions endpoint accepts fully formatted Glimmer prompts. Opening the answer message directly changes the task compared with a regular chat request. Keep the two measurements separate. Treat text sent to a raw endpoint as trusted input because it can contain role and control tokens.
+
+### Optional faster prompt reads
+
+`--prompt-int8` is off by default. It runs eligible projections in complete, non-final 256-token prompt chunks using signed INT8 operands with INT32 accumulation. The last chunk and incomplete chunks stay at the usual precision. A short prompt can therefore see no benefit. The option operates on an EXL3 pack and requires no weight changes.
+
+The integer products can change the stored attention keys and values. Later words can differ even with a fixed seed and exact verification. This setting accelerates reading an input. It does not accelerate the token verification kernel. The server reports it as lossy, and a reproducible comparison should specify the prompt cache and chunk boundaries. Enable it only if its output tradeoff fits the task.
+
 ### Sampling and optional approximate prose
 
 On an unseeded single-session request with positive temperature, the drafter samples siblings without replacement. The verifier accepts a proposal with probability `min(1, p/q)`. A rejected proposal leaves the positive part of `p - q` for the next sibling. The final choice has the target distribution. Explicit seeds keep the usual reproducible target draws. Greedy generation stays exact by default.
@@ -59,8 +72,10 @@ The first decode bucket borrows idle prompt buffers for KV transfers. For longer
 
 ## Data path
 
-The pack preserves the checkpoint trellises and scales. The loader rearranges input tiles into contiguous output pairs for four warps. It permutes large matrices in independent stripes to bound peak scratch use. Each matrix keeps its own input transform, including grouped attention and feed-forward products. Tensor-core products accumulate in FP32. Every lookup and draft runs through the full target output projection.
+The pack preserves the checkpoint trellises and scales. The loader rearranges input tiles into contiguous output pairs for four warps. It permutes large matrices in independent stripes to bound peak scratch use. Each matrix keeps its own input transform, including grouped attention and feed-forward products. The target uses FP16 tensor-core operands and FP32 accumulation. Every lookup and draft runs through the complete target output projection.
 
-The BF16 input table stays in a read-only mapping. Only the required rows are gathered into pinned staging buffers. When weights exceed available device memory, projected down weights can move over PCIe while resident products execute. The host placement option above controls global attention caches separately from this weight placement.
+By default, only the five-layer assistant uses signed INT8 tensor-core products for eligible block projections. Each rotated input row has its own scale. The matrix product accumulates in INT32, then the engine applies the scales and output transform. This changes which tokens the assistant proposes. The target still verifies them with its original arithmetic. The assistant’s context projections, KV rings and output scoring keep their existing precision. The weight files need no conversion for this change.
+
+The BF16 input table stays in a read-only mapping. Only the required rows are gathered into pinned staging buffers. When the weights exceed available device memory, the loader can split each selected feed-forward down projection on a 32-row boundary. A prefix then streams over PCIe while its suffix and scales stay on the GPU. Two buffers let the next copy overlap work on an earlier layer. If the driver reduces the available memory while the loader prepares those buffers, the loader can restore whole host matrices and give the optional storage back to the KV pool. The host placement option above controls global attention caches independently.
 
 This build uses one active text session. Its numerical behavior differs from the original ExLlamaV3 runner, so evaluate it independently before quoting a quality score. Vision, adapters and multi-GPU inference are outside the tested EXL3 configuration.
