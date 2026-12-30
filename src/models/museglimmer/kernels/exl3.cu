@@ -1,10 +1,10 @@
 // Dense EXL3. In memory, one output pair spans all its input tiles. The original FP16 scales follow the trellis.
 #include "basalt/models/museglimmer/exl3.hpp"
+#include "basalt/throw.hpp"
 #include "../../../kernels/cuda/exl3_codes.cuh"
 #include "../../../kernels/cuda/stq_pair_common.cuh"
 #include <cuda_bf16.h>
 #include <algorithm>
-#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -211,7 +211,7 @@ __global__ void group_swiglu(Bundle b, const float* y, __nv_bfloat16* out) {
 void grouped(Bundle b, const void* input, float* y, void* scratch, cudaStream_t st) {
     if (b.k <= 0 || b.k % 128 || b.width <= 0 || b.width % 128 || b.kv < 0 || b.kv % 128 ||
         b.tokens < 1 || b.tokens > 16 || b.rate < 3 || b.rate > 8)
-        throw std::invalid_argument("museglimmer: invalid grouped EXL3 product");
+        basalt::throw_invalid("museglimmer: invalid grouped EXL3 product");
     const int groups = b.kv ? 4 : 2;
     group_inputs<<<dim3(b.k / 128, b.tokens, groups), 128, 0, st>>>(
         b, static_cast<const __nv_bfloat16*>(input), static_cast<half*>(scratch));
@@ -282,7 +282,7 @@ void exl3_swiglu(int type, const void* gate, const void* up, const void* input, 
 
 void exl3_pair_tiles(int type, const void* src, void* dst, int k, int rows, void* stream) {
     if (!exl3_type(type) || k <= 0 || k % 128 || rows <= 0)
-        throw std::invalid_argument("museglimmer: invalid EXL3 tile shape");
+        basalt::throw_invalid("museglimmer: invalid EXL3 tile shape");
     const int it = k / 16, pairs = exl3_padded(rows) / 32, rate = type - 160;
     const int vectors = it * pairs * 2 * rate;
     pair_tiles<<<(vectors + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -291,10 +291,10 @@ void exl3_pair_tiles(int type, const void* src, void* dst, int k, int rows, void
 
 void exl3_reorder_bounded(int type, void* data, int k, int rows, void* scratch, uint64_t scratch_bytes, void* stream) {
     if (!exl3_type(type) || k <= 0 || k % 128 || rows <= 0)
-        throw std::invalid_argument("museglimmer: invalid EXL3 tile shape");
+        basalt::throw_invalid("museglimmer: invalid EXL3 tile shape");
     const int it = k / 16, pairs = exl3_padded(rows) / 32, stride = (type - 160) * 4;
     const int width = int(std::min<uint64_t>(stride, scratch_bytes / (sizeof(uint2) * it * pairs)));
-    if (!width) throw std::invalid_argument("museglimmer: EXL3 tile scratch too small");
+    if (!width) basalt::throw_invalid("museglimmer: EXL3 tile scratch too small");
     auto st = static_cast<cudaStream_t>(stream);
     auto* a = static_cast<uint2*>(data);
     auto* b = static_cast<uint2*>(scratch);
@@ -308,7 +308,7 @@ void exl3_reorder_bounded(int type, void* data, int k, int rows, void* scratch, 
 void exl3_dense(int type, const void* weight, const void* input, bool bf16, float* output, int ld, int tokens,
                 int k, int rows, void* scratch, void* stream, float multiplier, float softcap) {
     if (!exl3_type(type) || k <= 0 || k % 128 || rows <= 0 || tokens <= 0 || ld < rows)
-        throw std::invalid_argument("museglimmer: invalid EXL3 product");
+        basalt::throw_invalid("museglimmer: invalid EXL3 product");
     const int padded = exl3_padded(rows);
     const auto* w = static_cast<const uint32_t*>(weight);
     const auto* suh = reinterpret_cast<const half*>(w + size_t(k) * padded * (type - 160) / 64);

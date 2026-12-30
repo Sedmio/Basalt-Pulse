@@ -4,13 +4,13 @@
 // products over that time.  Exit 77 without a GPU.
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/models/museglimmer/prompt_i8.hpp"
+#include "basalt/platform/elapsed_clock.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -277,10 +277,10 @@ template <class F>
 double us(F&& f) {
     for (int i = 0; i < 3; ++i) f();
     ck(cudaDeviceSynchronize());
-    const auto t = std::chrono::steady_clock::now();
+    const auto t = basalt::platform::ElapsedClock::now();
     for (int i = 0; i < 20; ++i) f();
     ck(cudaDeviceSynchronize());
-    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / 20;
+    return std::chrono::duration<double, std::micro>(basalt::platform::ElapsedClock::now() - t).count() / 20;
 }
 
 void bench(int64_t rows, int64_t K, int T) {
