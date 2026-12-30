@@ -99,6 +99,19 @@ int main() {
         check(ring_cells(g) == 2400 && checkpoint_lag(g) == prompt_chunk(g), "EXL3 grid and saved history");
         check(ring_cells(g) - g.window >= checkpoint_lag(g) + kBatchRows, "room for rejected proposals");
         check(ring_cells(g) % 32 == 0 && ring_cells(g) % 48 == 0, "attention tile alignment");
+        g.n_kv = 2;
+        g.hd = 128;
+        check(layer_kv(KvType::N4I8, true) == KvType::I8 && layer_kv(KvType::N4I8, false) == KvType::N4,
+              "mixed global and window layer types");
+        check(cell_bytes(g, KvType::N4I8, false) == 144 && cell_bytes(g, KvType::N4I8, true) == 272,
+              "mixed cache includes per-group scales and alignment");
+        check(host_stage_cells(g, 4096, KvType::N4I8) == 4096 &&
+              host_stage_cells(g, 524288, KvType::N4I8) == kHostBucket + kBatchRows &&
+              host_stage_cells(g, 524288, KvType::N4) == 524288, "mixed host staging respects the bucket boundary");
+        check(cell_bytes(g, KvType::N4, true) == 512 && cell_bytes(g, KvType::I8, false) == 272,
+              "existing KV selections are unchanged");
+        check(kv_cell_bytes(KvType::N4I8, g.n_kv, g.hd) == 144 &&
+              prefetch_bytes(g, KvType::N4I8, 262144) == 72 * kMiB, "mixed global prefetch sizing");
     }
     constexpr int64_t kWindow = 2048, kCells = kWindow + kBatchRows;
     {

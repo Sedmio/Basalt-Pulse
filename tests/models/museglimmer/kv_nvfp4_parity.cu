@@ -223,6 +223,27 @@ void decode(int rows, int window, int pos0) {
     check(h4 == h16, what);
     std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
     check(h4 == h1, what);
+    if (!window && pos0 == 5000) {
+        uint8_t* plane = nullptr;
+        const size_t bytes = 2 * 3072 * cb;
+        ck(cudaMalloc(&plane, bytes + 32));
+        ck(cudaMemset(plane, 0x7d, bytes + 32));
+        a.act = one;
+        a.host_prefix = 4096;
+        a.host_limit = cap;
+        a.host_plane = plane;
+        a.host_bytes = bytes;
+        mg::attn_decode(a, rows, nullptr);
+        ck(cudaDeviceSynchronize());
+        check(down(one, on) == h4, "chunk-staged global KV matches unstaged attention");
+        const auto guard = down(plane + bytes, 32);
+        check(std::all_of(guard.begin(), guard.end(), [](uint8_t x) { return x == 0x7d; }),
+              "chunk staging stays inside the offered space");
+        const auto copied = down(plane, bytes);
+        check(std::any_of(copied.begin(), copied.end(), [](uint8_t x) { return x != 0x7d; }),
+              "global attention used the staging area");
+        ck(cudaFree(plane));
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
         cudaFree(t);
@@ -390,7 +411,8 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     ck(cudaMalloc(&sk, stage_bytes));
     ck(cudaMalloc(&sv, stage_bytes));
     if (stage_cells) ck(cudaMalloc(&state, state_bytes));
-    // Ada expands both planes to FP16 in a single pass, without pipeline state.
+    // The global path can resume the same FP32 accumulators at a tile boundary.
+    a.slice_global = stage_cells >= 32 && !window && !prefetched;
     constexpr bool ada = BASALT_CUDA_CC < 90;
     const bool expand = ada && (window == 0 || cap % 32 == 0) &&
                         stage_bytes >= (size_t) cells * KV * HD * sizeof(__half);
@@ -429,7 +451,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
                         (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
     bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
     if (ada) {
-        if (!expand) planes_ok = untouched(sk) && untouched(sv);
+        if (!expand && !a.slice_global) planes_ok = untouched(sk) && untouched(sv);
     } else if (stage == Stage::Inline || stage == Stage::DevicePacked) {
         planes_ok = untouched(sk) && untouched(sv);
     } else if (raw) {
@@ -607,6 +629,7 @@ int main(int argc, char** argv) {
     prompt_staged_bitwise(i8, "int8", 2048, 4128, 4063, 65, "ring", Stage::Inline, 0, true);
     prompt_staged_bitwise(i8, "int8", 0, 4155, 4096, 59, "packed device cache", Stage::DevicePacked);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
     if (argc > 1 && std::string(argv[1]) == "--bench")

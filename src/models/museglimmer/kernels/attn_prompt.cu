@@ -615,7 +615,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     }
 #else   // below sm_90: tiles of 32 keys, streamed in by the whole block (launch_ada_stream), or one at a time where a quantized cache has no room to be written out
     const auto run = [&](auto kf) {   // (the same bits either way)
-        if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), kAdaKeys>(a, rows, G, st);
+        if (!launch_ada_stream<kf()>(a, rows, G, p, st)) launch_ada<kf(), kAdaKeys>(a, rows, G, st);
     };
     if (p.kv_type == KvType::F16) run(std::integral_constant<int, F16>{});
     else if (p.kv_type == KvType::I8) run(std::integral_constant<int, I8>{});

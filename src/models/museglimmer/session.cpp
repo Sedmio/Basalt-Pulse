@@ -140,13 +140,16 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     const int slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0);
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
-    const int64_t stage_cells = kv_host_vmm ? context : 0;
+    const bool bounded = kv_host_vmm && bounded_host_kv(g, kv);
+    const int64_t stage_cells = kv_host_vmm && !bounded ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
     const size_t prompt_bytes = PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split);
     sum += core::cuda_malloc_bytes(prompt_bytes);
     {
-        const bool borrow = g.exl3 && sessions == 1 && !kv_host_vmm && !split;
-        PromptLoan loan{borrow ? prompt_bytes : 0};
+        const bool borrow = g.exl3 && sessions == 1 && (!kv_host_vmm || bounded) && !split;
+        const size_t row_bytes = size_t(prompt_chunk(g)) * g.n_embd * sizeof(float);
+        const size_t reserved = bounded ? row_bytes + 2 * std::max(row_bytes, min_stage_bytes) : 0;
+        PromptLoan loan{borrow && prompt_bytes > reserved ? prompt_bytes - reserved : 0};
         const auto plan = [&](size_t n) -> void* { return loan.take(n) ? mark : count(n); };
         Shared s;
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, plan, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8,
@@ -194,9 +197,14 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const int alloc_slots = alias ? 0 : n_slots;
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
-    const bool borrow = main && m.geo().exl3 && m.sessions() == 1 && !m.kv_host_vmm() && !m.cut().split();
+    const bool bounded = m.kv_host_vmm() && bounded_host_kv(m.geo(), m.kv_type());
+    const bool borrow = main && m.geo().exl3 && m.sessions() == 1 && (!m.kv_host_vmm() || bounded) && !m.cut().split();
     if (borrow && !prompt.init(m, err)) return false;
-    const auto spare = borrow ? prompt.vision_scratch() : std::span<uint8_t>{};
+    auto spare = borrow ? prompt.vision_scratch() : std::span<uint8_t>{};
+    if (borrow && bounded) {
+        const auto* after = static_cast<const uint8_t*>(prompt.stage_v()) + prompt.stage_bytes();
+        spare = spare.subspan(size_t(after - spare.data()));
+    }
     PromptLoan loan{spare.size()};
     const auto storage = [&](size_t bytes) -> void* {
         const size_t start = loan.at;
@@ -208,9 +216,13 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     if (borrow && ws.tickets_n) ws.tickets = static_cast<int32_t*>(a(ws.tickets_n * 4));
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
-        kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
+        kv_cap_bytes = (size_t) host_stage_cells(m.geo(), m.context(), m.kv_type()) * cell_b;
+        kv_alias_stride = (kv_cap_bytes + 255) & ~(size_t) 255;
         kv_stage_slots = n_slots;
-        kv_cap_bytes = (size_t) m.context() * cell_b;
+        if (borrow && kv_cap_bytes + (n_slots - 1) * kv_alias_stride > prompt.stage_bytes()) {
+            err = "insufficient prompt scratch for global KV staging";
+            return false;
+        }
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;

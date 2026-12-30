@@ -16,6 +16,8 @@
 "                       VRAM; default fp16\n"
 "  --kv nvfp4           4-bit K/V: E2M1 codes + an E4M3 scale per 16 values, K after a Hadamard\n"
 "                       rotation; about half of int8's memory\n"
+"  --kv nvfp4-int8      Muse Glimmer uses NVFP4 in global layers and scaled INT8 in window layers\n"
+"                       (experimental)\n"
 "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
 "                       (vs int8's 1,056); works with --kv-resident\n"
 "  --kv k8v5            hybrid: rotated Q8_0 K + rotated Q5_1 V, 45.3% of fp16;\n"

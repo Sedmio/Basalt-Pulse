@@ -18,7 +18,7 @@ size_t Session::running_bytes() const {
 // A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
 // another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
 bool Session::disk_identity_extra(std::string& out) const {
-    out = "rings cut";
+    out = m_.kv_type() == KvType::N4I8 ? "int8 rings nvfp4 globals cut" : "rings cut";
     for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
     return true;
 }

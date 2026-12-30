@@ -216,8 +216,12 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
 // written out once as fp16 cells for the layer (stage_kv_to_fp16_kernel). A position gets the same bits whatever rows it runs with.
 constexpr int kAdaWarps = 12, kAdaKeys = 32, kAdaStages = 4;
 
+// A slice starts on a key-tile boundary. Resume the unreduced per-lane
+// accumulator and online softmax state so the key order is unchanged.
+template<bool Sliced>
 __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(const PromptArgs a, int rows, int64_t cells, const uint8_t* __restrict__ kb,
-                                                                              const uint8_t* __restrict__ vb, int64_t cs, int64_t vcs) {
+                                                                              const uint8_t* __restrict__ vb, int64_t cs, int64_t vcs,
+                                                                              int begin, bool final, float2* state) {
     constexpr int KS = HD / 16, NT = HD / 8, NK = kAdaKeys / 8, TILE = 2 * kAdaKeys * HD * 2, NTH = kAdaWarps * 32;
     extern __shared__ __align__(1024) uint8_t sm[];
     const LayerShape sh = a.sh;
@@ -228,7 +232,9 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per), P = last - first + 1;
     const bool computes = wp < (P * G + 15) / 16;
     const int kmax = (int) a.pos0 + last, kmin = Wn > 0 ? max(0, (int) a.pos0 + first - Wn + 1) : 0;
-    const int t0 = kmin / kAdaKeys, t1 = kmax / kAdaKeys, cap = (int) a.kv.cap, kbase = kmin - kmin % cap;
+    const int t0 = Sliced ? begin / kAdaKeys : kmin / kAdaKeys;
+    const int t1 = (Sliced ? min(kmax, begin + int(cells) - 1) : kmax) / kAdaKeys;
+    const int cap = (int) a.kv.cap, kbase = Sliced ? begin : kmin - kmin % cap;
     const auto load = [&](int tile) {
         if (tile <= t1) {
             int c0 = tile * kAdaKeys - kbase;
@@ -264,6 +270,24 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
             rhead[e] = h * G + (rok[e] ? rr / P : 0);
             rhi[e] = (int) a.pos0 + rrow[e];
             rlo[e] = Wn > 0 ? rhi[e] - Wn + 1 : 0;
+        }
+        if constexpr (Sliced) {
+            if (begin) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    if (!rok[e]) continue;
+                    const size_t row = size_t(rrow[e]) * sh.n_head + rhead[e];
+                    const float2 pair = state[4 * row + t];
+                    m[e] = pair.x;
+                    l[e] = pair.y;
+#pragma unroll
+                    for (int dt = 0; dt < NT; ++dt) {
+                        const float2 v = *reinterpret_cast<const float2*>(a.out + row * HD + 2 * t + dt * 8);
+                        o[dt][2 * e] = v.x;
+                        o[dt][2 * e + 1] = v.y;
+                    }
+                }
+            }
         }
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
@@ -341,6 +365,20 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
         }
     }
     if (!computes) return;
+    if constexpr (Sliced) {
+        if (!final) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                if (!rok[e]) continue;
+                const size_t row = size_t(rrow[e]) * sh.n_head + rhead[e];
+                state[4 * row + t] = make_float2(m[e], l[e]);
+#pragma unroll
+                for (int dt = 0; dt < NT; ++dt)
+                    *reinterpret_cast<float2*>(a.out + row * HD + 2 * t + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
+            }
+            return;
+        }
+    }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const float L = qsum(l[e]);
@@ -359,7 +397,10 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
 
 // The streaming kernel, a quantized cache's cells written out into `ks`, `vs` (`bytes` each) first. False when they do not fit there.
 template <int KF>
-bool launch_ada_stream(PromptArgs a, int rows, int G, void* ks, void* vs, size_t bytes, cudaStream_t st) {
+bool launch_ada_stream(PromptArgs a, int rows, int G, const AttnPrompt& p, cudaStream_t st) {
+    void* ks = p.stage_k;
+    void* vs = p.stage_v;
+    const size_t bytes = p.stage_bytes;
     SegKv& kv = a.kv;
     const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD), wide = (int64_t) a.sh.n_kv * HD * 2;
     if (kv.cs == 0) kv.cs = cb;
@@ -369,14 +410,32 @@ bool launch_ada_stream(PromptArgs a, int rows, int G, void* ks, void* vs, size_t
     const uint8_t *kb = static_cast<const uint8_t*>(kv.k), *vb = static_cast<const uint8_t*>(kv.v);
     int64_t cs = kv.cs, vcs = kv.vcs;
     if constexpr (KF != (int) KvType::F16) {
-        if (ks == nullptr || vs == nullptr || (size_t) (cells * wide) > bytes) return false;
+        if (!ks || !vs) return false;
+        if ((size_t) (cells * wide) > bytes) {
+            const int64_t span = (int64_t) (bytes / wide) / kAdaKeys * kAdaKeys;
+            if (!p.slice_global || a.sh.window || !span || !p.stage_state ||
+                p.stage_state_bytes < size_t(rows) * a.sh.n_head * 4 * sizeof(float2)) return false;
+            const dim3 grid((unsigned) shape(a, rows, G, kAdaWarps));
+            constexpr int shared = kAdaStages * 2 * kAdaKeys * HD * 2;
+            cudaFuncSetAttribute(attn_prompt_stream_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+            for (int64_t i = 0; i < cells; i += span) {
+                const int64_t count = std::min(span, cells - i);
+                const dim3 stage_grid((unsigned) ((count * a.sh.n_kv * (HD / 8) + 255) / 256), 2);
+                stage_kv_to_fp16_kernel<KF><<<stage_grid, 256, 0, st>>>(kb + i * cs, cs, vb + i * vcs, vcs,
+                    static_cast<__half*>(ks), static_cast<__half*>(vs), (int) count, a.sh.n_kv);
+                attn_prompt_stream_kernel<true><<<grid, kAdaWarps * 32, shared, st>>>(
+                    a, rows, count, static_cast<uint8_t*>(ks), static_cast<uint8_t*>(vs), wide, wide, (int) i,
+                    i + count == cells, static_cast<float2*>(p.stage_state));
+            }
+            return true;
+        }
         const dim3 sgrid((unsigned) ((cells * a.sh.n_kv * (HD / 8) + 255) / 256), 2);
         stage_kv_to_fp16_kernel<KF><<<sgrid, 256, 0, st>>>(kb, cs, vb, vcs, static_cast<__half*>(ks), static_cast<__half*>(vs), (int) cells, a.sh.n_kv);
         kb = static_cast<const uint8_t*>(ks), vb = static_cast<const uint8_t*>(vs), cs = vcs = wide;
     }
     const dim3 grid((unsigned) shape(a, rows, G, kAdaWarps));
     constexpr int smem = kAdaStages * 2 * kAdaKeys * HD * 2;
-    cudaFuncSetAttribute(attn_prompt_stream_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    attn_prompt_stream_kernel<<<grid, kAdaWarps * 32, smem, st>>>(a, rows, cells, kb, vb, cs, vcs);
+    cudaFuncSetAttribute(attn_prompt_stream_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    attn_prompt_stream_kernel<false><<<grid, kAdaWarps * 32, smem, st>>>(a, rows, cells, kb, vb, cs, vcs, 0, true, nullptr);
     return true;
 }

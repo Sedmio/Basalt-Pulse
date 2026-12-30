@@ -94,6 +94,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 
 ## Memory
 
+The [dense EXL3 guide](museglimmer-exl3.md) covers the single-session 8 GB build, its smaller rings and host placement.
+The following weight and ring sizes describe the standard packs.
+
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
 6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
@@ -104,6 +107,7 @@ Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's cach
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
 | `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
+| `nvfp4-int8` (experimental) | 3.7 KiB | NVFP4 global cells and scaled INT8 in the 39 sliding-window layers |
 
 `nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
 tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A

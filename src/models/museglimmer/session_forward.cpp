@@ -249,7 +249,8 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
         embed_tokens(m_, tok, rows, x.x, stream_);
     }
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
+    layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix, nullptr, nullptr, nullptr, nullptr, true,
+           head > 0 ? logits : nullptr);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
@@ -262,8 +263,14 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     }
 }
 
+struct WindowPlanes {
+    uint8_t* base = nullptr;
+    size_t stride = 0;
+    int slots = 0;
+};
+
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
-void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, KvType kv_type, KvSegs& kv, const int32_t* pos,
+void stage_global_kv(Shared& x, const WindowPlanes& planes, const MuseGlimmerModel& m, const LayerShape& s, KvType kv_type, KvSegs& kv, const int32_t* pos,
                      int rows, const int32_t* tree, const model::BatchView* view, int64_t dma_prefix,
                      int buf, StageHostMode mode, bool update_kv, cudaStream_t st) {
     const int64_t cb = (int64_t) kv_cell_bytes(kv_type, s.n_kv, s.hd);
@@ -273,8 +280,12 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
     void* base_v = x.kv_alias_prompt
         ? (x.prompt.stage_v() ? static_cast<uint8_t*>(x.prompt.stage_v()) + (buf ? x.kv_alias_stride : 0) : nullptr)
         : x.kv_v[buf];
+    if (planes.base) {
+        base_k = planes.base + 2 * buf * planes.stride;
+        base_v = planes.base + (2 * buf + 1) * planes.stride;
+    }
     if (cb <= 0 || !base_k || !base_v) return;
-    const int64_t cap_cells = (int64_t) (x.kv_cap_bytes / (uint64_t) cb);
+    const int64_t cap_cells = int64_t((planes.base ? planes.stride : x.kv_cap_bytes) / cb);
     if (cap_cells <= 0) return;
     const auto copy_one = [&](const void* k_src, const void* v_src, void* k_dst, void* v_dst, const int32_t* p_ptr,
                               int seg_rows, int64_t seg_cap, int64_t seg_prefix) {
@@ -306,6 +317,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         if (update_kv) {
             kv.c[0].k = base_k;
             kv.c[0].v = base_v;
+            kv.c[0].cap = std::min(kv.c[0].cap, cap_cells);
         }
         return;
     }
@@ -333,12 +345,27 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 constexpr int64_t kWarmKeys = 8192;
 
 void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
-                     const int32_t* pos_override, float* dacc, float* const* tap_out, bool do_taps) {
+                     const int32_t* pos_override, float* dacc, float* const* tap_out, bool do_taps, float* pending_head) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = pos_override ? pos_override : (x.io + x.R);
     const int32_t* tree_pos = tree ? x.tree : nullptr;
-    const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
+    // The graph key includes this fixed DMA bucket. The target writes its
+    // logits after all attention has completed, so they can hold a larger
+    // prefix during the layers. If even one full prefix cannot fit, use
+    // the complete mapped cache directly, never a partial staged buffer.
+    WindowPlanes planes{nullptr, 0, x.kv_stage_slots};
+    const bool extended = m_.kv_host_vmm() && bounded_host_kv(g_, m_.kv_type()) && dma_prefix > 0;
+    if (extended) {
+        const int64_t cells = std::min(m_.context(), dma_prefix + kHostBucket + kBatchRows);
+        const size_t bytes = size_t(cells) * cell_bytes();
+        const size_t room = pending_head && alone() && !view_ ? size_t(m_.verify_rows()) * g_.n_vocab * sizeof(float) : 0;
+        planes.stride = (bytes + 255) & ~size_t(255);
+        planes.slots = int(std::min<size_t>(2, room / (2 * planes.stride)));
+        if (planes.slots > 0) planes.base = reinterpret_cast<uint8_t*>(pending_head);
+    }
+    const bool stage_kv = !extended || planes.base;
+    const bool async_stage = stage_kv && m_.kv_host_vmm() && x.kv_copy != nullptr && planes.slots >= 2;
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
             if (m_.layer_host_vmm(k)) return k;
@@ -352,7 +379,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             if (next_global(first_g + 1) < l1) cudaEventRecord(x.kv_copy_ready[1], st);
             cudaStreamWaitEvent(x.kv_copy, x.kv_copy_ready[0], 0);
             KvSegs gk = kv_segs(first_g);
-            stage_global_kv(x, m_, m_.layer(first_g).sh, m_.layer_kv_type(first_g), gk, pos, rows, tree_pos, view_,
+            stage_global_kv(x, planes, m_, m_.layer(first_g).sh, m_.layer_kv_type(first_g), gk, pos, rows, tree_pos, view_,
                             dma_prefix, 0, StageHostMode::Prefix, false, x.kv_copy);
             cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
         }
@@ -397,30 +424,39 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.warm_keys = paired || (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
-        if (m_.layer_host_vmm(l) && s.window == 0) {
+        if (stage_kv && m_.layer_host_vmm(l) && s.window == 0) {
             if (async_stage) {
                 used_buf = g_idx & 1;
                 cudaStreamWaitEvent(st, x.kv_copy_done[used_buf], 0);
-                stage_global_kv(x, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, used_buf,
+                stage_global_kv(x, planes, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, used_buf,
                                 StageHostMode::Tail, true, st);
                 const int ng = next_global(l + 1);
                 if (ng < l1) {
                     const int nb = used_buf ^ 1;
                     cudaStreamWaitEvent(x.kv_copy, x.kv_copy_ready[nb], 0);
                     KvSegs nk = kv_segs(ng);
-                    stage_global_kv(x, m_, m_.layer(ng).sh, m_.layer_kv_type(ng), nk, pos, rows, tree_pos, view_,
+                    stage_global_kv(x, planes, m_, m_.layer(ng).sh, m_.layer_kv_type(ng), nk, pos, rows, tree_pos, view_,
                                     dma_prefix, nb, StageHostMode::Prefix, false, x.kv_copy);
                     cudaEventRecord(x.kv_copy_done[nb], x.kv_copy);
                 }
                 ++g_idx;
             } else {
-                stage_global_kv(x, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, 0,
-                                StageHostMode::Full, true, st);
+                if (extended)
+                    stage_global_kv(x, planes, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, 0,
+                                    StageHostMode::Prefix, false, st);
+                stage_global_kv(x, planes, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, 0,
+                                extended ? StageHostMode::Tail : StageHostMode::Full, true, st);
             }
         }
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = gate, a.ld_gate = p.ldq, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
+        if (extended && !planes.base && pending_head && alone() && !view_ && m_.layer_host_vmm(l)) {
+            a.host_plane = pending_head;
+            a.host_bytes = size_t(m_.verify_rows()) * g_.n_vocab * sizeof(float);
+            a.host_prefix = dma_prefix;
+            a.host_limit = std::min(m_.context(), dma_prefix + kHostBucket + kBatchRows);
+        }
         // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());

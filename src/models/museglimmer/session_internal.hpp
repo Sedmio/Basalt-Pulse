@@ -74,8 +74,7 @@ inline int64_t host_stage_bucket(int64_t cells, int64_t max_ctx) {
 }
 
 inline int64_t host_dma_prefix(int64_t min_pos) {
-    constexpr int64_t kGran = 16384;
-    return min_pos > 0 ? (min_pos / kGran) * kGran : 0;
+    return min_pos > 0 ? (min_pos / kHostBucket) * kHostBucket : 0;
 }
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
@@ -276,6 +275,7 @@ public:
     /// The parked cells' format (ConversationKv::format: 3 fp16, 1 E4M3, 4 scaled int8, 5 NVFP4) and a global layer's cell bytes
     int cell_format() const {
         const KvType t = m_.kv_type();
+        if (t == KvType::N4I8) return 7;   // never restore mixed caches with FP16 rings
         if (g_.hierarchical) return 6;   // keep approximate histories separate from ordinary INT8
         return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
@@ -338,7 +338,7 @@ private:
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
                 SplitGraph* share = nullptr, const int32_t* pos_override = nullptr, float* dacc = nullptr,
-                float* const* tap_out = nullptr, bool do_taps = true);
+                float* const* tap_out = nullptr, bool do_taps = true, float* pending_head = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);

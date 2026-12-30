@@ -303,7 +303,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
-    const int64_t cells = m_->kv_host_vmm() ? m_->context() : 0;
+    const int64_t cells = m_->kv_host_vmm() && !bounded_host_kv(m_->geo(), m_->kv_type()) ? m_->context() : 0;
     const size_t min_stage_bytes =
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
@@ -720,6 +720,17 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_state = mx8 ? mxh_ : a4d_;
                 a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
             }
+        }
+        // A global prefix can be longer than a single pair of output
+        // planes. The two MLP products and their packed input are idle here.
+        if (bounded_host_kv(g, m.kv_type()) && !s.window && m.kv_host_vmm()) {
+            const size_t count = (size_t) prompt_chunk(g);
+            a.stage_k = gate_;
+            a.stage_v = up_;
+            a.stage_bytes = count * F * sizeof(float);
+            a.stage_state = q8_;
+            a.stage_state_bytes = count * std::max<int64_t>({F, E, qd}) * sizeof(uint16_t);
+            a.slice_global = true;
         }
         if (g.hierarchical && !s.window)
             zha::attend(m.hierarchy()[l], {pos, a.q, s.n_head, 1.f, a.out, nullptr, nullptr, nullptr,

@@ -3,9 +3,12 @@
 This experimental build runs the text side of Muse Glimmer 1.5 30B on a single Ada GPU with one active sequence. It needs the converter and engine from this branch. See [building](../building.md) for the toolkit and Python setup. Use the Muse-only build to shorten compilation.
 
 ~~~sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=museglimmer -DBUILD_TESTING=ON
-cmake --build build --target basalt basalt-bench museglimmer_exl3_test
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=museglimmer -DBASALT_BUILD_BENCH=ON -DBUILD_TESTING=ON
+cmake --build build --target basalt basalt-bench museglimmer_exl3_test museglimmer_draft_ring_test museglimmer_kv_nvfp4_parity spec_tests
 build/museglimmer_exl3_test
+build/museglimmer_draft_ring_test
+build/museglimmer_kv_nvfp4_parity
+build/spec_tests
 ~~~
 
 ## Convert
@@ -25,15 +28,33 @@ Omit the drafter on all three commands to produce a target-only pack. Verificati
 Start the local server with the standard Basalt CLI. Select a context size that leaves room for generation and a small runtime margin.
 
 ~~~sh
-bin/basalt serve muse.basalt --host 127.0.0.1 --port 8874 --kv int8 --max-context 4096 --max-running 1 --spec 16 --prompt-cache 0
+bin/basalt serve muse.basalt --host 127.0.0.1 --port 8874 --kv int8 --max-context 4096 --max-running 1 --spec 16 --prompt-cache 1 --vram-reserve-mib 64
 ~~~
 
-Use `--spec 0` for target-only decoding. Speculative verification accepts proposals only after the target checks them. For long greedy copies the server can also propose matching text from the request history, up to 64 rows per pass. The standalone token CLI uses a different generation loop. Measure coding and file-edit performance separately. A short prompt inside a large allocation does not measure a filled context.
+On a Windows laptop using WSL2, keep the pack on the Linux filesystem if space allows. The server reads embedding rows from that file during generation. Increase the VRAM reservation if the driver reports too little headroom.
+
+With `--spec 16`, the assistant drafts a tree. The target checks either eight or sixteen rows, depending on how much the remaining branches are likely to contribute. Every emitted token still comes from the target. An exact greedy prompt match can supply up to 64 rows. A request to rewrite an existing file can therefore run much faster than a new function or a chat reply.
+
+`--spec 8` limits both the assistant block and target window. `--spec 0` disables the assistant. The standalone token CLI has a separate generation loop. Measure the server if that is how the model is used. Use `--prompt-cache 0` for independent cold prompts.
+
+## Longer conversations
+
+Keep `--kv int8` when comparing against earlier runs of this port. The experimental `--kv nvfp4-int8` option stores each of the 13 global layers in NVFP4 and the 39 sliding-window layers in scaled INT8. This changes rounding and can change answers. The existing `--kv nvfp4` setting retains FP16 rings.
+
+To try the mixed cache with the global layers in host memory, run one server at a time.
+
+~~~sh
+bin/basalt serve muse.basalt --host 127.0.0.1 --port 8874 --kv nvfp4-int8 --kv-resident host --max-context 131072 --max-running 1 --spec 16 --prompt-cache 0 --vram-reserve-mib 64
+~~~
+
+Check the startup log for all 13 global layers in host NUMA VMM. This requires host virtual memory support in the CUDA driver. The global cells are backed as the conversation grows. At 3,744 bytes per occupied position their payload alone reaches 468 MiB at 128K, 936 MiB at 256K and 1,872 MiB at 512K. The INT8 rings on this build use about 48.6 MiB before allocator rounding. Weights, the assistant, temporary buffers, prompts and other applications need additional space.
+
+The first decode bucket borrows idle prompt buffers for KV transfers. For longer prefixes the model borrows the output buffer until the final layer. If the prefix is too large for that buffer, the attention kernel reads it in groups of complete chunks. Long prompts read their global keys in tiles and carry the unnormalized attention result between tiles. Both the transfers and the attention computation grow with the number of tokens actually in use. A large configured capacity alone says little about latency with a full conversation.
 
 ## Data path
 
-The pack uses the separate attention projections and folded normalization factors of the native text path. Metadata marks it with `museglimmer.native_exl3`. The loader accepts dense MUL1 trellises at half-bit increments from 1.5 through 4 bits. Each projection keeps the checkpoint tile order and both scales. The last output block computes the padded rows before cropping to the vocabulary. The drafter slices its feature projection along the input axis.
+The pack preserves the checkpoint trellises and scales. The loader rearranges input tiles into contiguous output pairs for four warps. It permutes large matrices in independent stripes to bound peak scratch use. Each matrix keeps its own input transform, including grouped attention and feed-forward products. Tensor-core products accumulate in FP32. Every lookup and draft runs through the full target output projection.
 
-The input token table stays in a read-only file mapping. Each step gathers only the required BF16 rows into pinned staging space. When the weights exceed the available device memory, the model can map selector tables and stage down projections while resident layers run. Host RAM, PCIe bandwidth, driver allocations and the context all affect speed.
+The BF16 input table stays in a read-only mapping. Only the required rows are gathered into pinned staging buffers. When weights exceed available device memory, projected down weights can move over PCIe while resident products execute. The host placement option above controls global attention caches separately from this weight placement.
 
-This path computes the full output projection. Its activation rounding, attention cache, sampling implementation and draft selection differ from the original ExLlamaV3 runner. Evaluate generated answers again before transferring any quality score. Vision, adapters and multi-GPU inference are outside the tested configuration.
+This build uses one active text session. Its numerical behavior differs from the original ExLlamaV3 runner, so evaluate it independently before quoting a quality score. Vision, adapters and multi-GPU inference are outside the tested EXL3 configuration.

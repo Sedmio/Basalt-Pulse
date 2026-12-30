@@ -299,7 +299,7 @@ public:
     int host_vmm_layers() const;
     int kv_stage_slots() const { return kv_stage_slots_; }
     bool kv_alias_prompt() const { return kv_alias_prompt_; }
-    /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
+    /// The format layer `l`'s cells take after resolving the window and global cache formats.
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
@@ -503,9 +503,18 @@ inline uint64_t prefetch_room(const Geometry& g, KvType kv, int64_t cells, uint6
 /// at most half of them (plan() holds them to it), and `room` (vision_room) comes on top. plan() and --gpu-plan size the
 /// layers they keep with it, so that both keep the same ones.
 inline uint64_t least_spare(uint64_t asked, bool vision, uint64_t room) { return asked - (vision ? asked / 2 : 0) + room; }
-/// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
+// A single EXL3 session can borrow the idle prompt output planes. Reserve
+// space for a verification window that starts at the end of one bucket.
+constexpr int64_t kHostBucket = 16384;
+inline bool bounded_host_kv(const Geometry& g, KvType kv) {
+    return g.exl3 && kv == KvType::N4I8;
+}
+inline int64_t host_stage_cells(const Geometry& g, int64_t context, KvType kv) {
+    return bounded_host_kv(g, kv) ? std::min(context, kHostBucket + kBatchRows) : context;
+}
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
-    if (kv != KvType::I8 || context <= 0) return 0;
+    if ((kv != KvType::I8 && !bounded_host_kv(g, kv)) || context <= 0) return 0;
+    context = host_stage_cells(g, context, kv);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b;

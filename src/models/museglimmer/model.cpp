@@ -38,8 +38,9 @@ namespace basalt::models::museglimmer {
 namespace {
 
 constexpr int kTypeQ2_0 = 42;
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8, nvfp4 or zha)
+// The adapter checks available formats before planning or loading.
 KvType kv_type_of(const std::string& kv) {
+    if (kv == "nvfp4-int8") return KvType::N4I8;
     return kv == "fp8" ? KvType::F8 : (kv == "int8" || kv == "zha") ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 

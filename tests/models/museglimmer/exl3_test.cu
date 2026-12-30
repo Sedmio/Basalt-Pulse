@@ -173,5 +173,6 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     for (int rate = 3; rate <= 8; ++rate)
         if (!group_trial(rate) || !trial(rate, rate == 4 ? 6656 : 256, rate == 8 ? 192 : 256)) return 1;
+    if (!trial(3, 384, 128) || !trial(8, 128, 192)) return 1;
     return 0;
 }
