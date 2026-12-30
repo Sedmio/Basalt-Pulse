@@ -595,6 +595,8 @@ int main(int argc, char** argv) {
             prompt_staged_bitwise(c.kt, c.label, 0, 4155, 4096, 59, "other prefetched format", Stage::Inline, 0, true);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
         prompt_staged_bitwise(c.kt, c.label, 0, 4096, 3968, 128, "global, small planes", Stage::Expanded, 256);
+        // Full earlier slabs, then a slab containing the first query, then the short final tail.
+        prompt_staged_bitwise(c.kt, c.label, 0, 4351, 4095, 256, "global, causal boundary", Stage::Expanded, 1024);
         prompt_staged_bitwise(c.kt, c.label, 0, 106496, 106367, 129, "global, exact fit", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 0, 106625, 106496, 129, "global, second slab", Stage::Expanded, 106496);
         prompt_staged_bitwise(c.kt, c.label, 0, 213121, 212992, 129, "global, third slab", Stage::Expanded, 106496);
