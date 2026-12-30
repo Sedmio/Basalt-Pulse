@@ -413,9 +413,12 @@ bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, 
 
 // On a tight card, replace a few large transfers with small regular
 // copies. Plan against the actual free memory after the session is ready.
-model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep) {
+model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep, bool& pressure) {
     const uint64_t room = pool_room();
-    if (room <= keep) return {};
+    if (room <= keep) {
+        pressure = true;
+        return {};
+    }
     std::vector<Exl3Transfer> pieces;
     for (const auto& c : mapped_copies_) {
         const auto down = [&](const LayerWeights& layer) { return &layer.down == c.mat; };
@@ -428,8 +431,13 @@ model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep) {
     if (!plan.slot) return {};
     const size_t mark = dev_.size();
     auto* buf = static_cast<uint8_t*>(device_buf(plan.bytes));
-    if (!buf) { (void) cudaGetLastError(); return {}; }
+    if (!buf) {
+        (void) cudaGetLastError();
+        pressure = true;
+        return {};
+    }
     if (pool_room() < keep) {
+        pressure = true;
         release_dev_from(mark);
         return {};
     }
@@ -493,6 +501,7 @@ model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep) {
             }
             mapped_copies_[i].mat->resident = {};
         }
+        pressure = true;
         release_dev_from(mark);
         basalt::log::warn("basalt museglimmer", "released optional EXL3 suffixes to preserve KV room");
         return {};
@@ -571,8 +580,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t uncounted = has_drafter() && !geo().exl3 ? 256 * kMiB : 0;
         const uint64_t keep = one_conv(0) + floor_extras_[0] + uncounted;
         void* transfer = nullptr;
+        // A budget change during optional staging can be transient. Do not
+        // immediately spend the returned memory promoting whole matrices.
+        bool pressure = false;
         if (geo().exl3 && mapped_copies_.size() >= 6) {
-            if (const auto r = stage_prefixes(keep); !r.ok()) return r;
+            if (const auto r = stage_prefixes(keep, pressure); !r.ok()) return r;
             transfer = transfer_slots_[0];
         }
         const bool partial = transfer != nullptr;
@@ -605,11 +617,19 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             }
             uint64_t bytes = 0;
             for (const auto& c : mapped_copies_) bytes = std::max(bytes, c.bytes);
+            const size_t first_slot = dev_.size();
+            const auto need = core::cuda_malloc_bytes(bytes);
             for (auto& slot : transfer_slots_) {
-                if (!bytes || pool_room() <= keep + core::cuda_malloc_bytes(bytes)) break;
+                if (!bytes || pool_room() <= keep + need + (pressure ? need : 0)) break;
                 slot = device_buf(bytes);
-                if (!slot) { (void) cudaGetLastError(); break; }
+                if (!slot) { (void) cudaGetLastError(); pressure = true; break; }
                 ++upload_slots_;
+            }
+            if (upload_slots_ && pool_room() < keep) {
+                release_dev_from(first_slot);
+                for (auto& slot : transfer_slots_) slot = nullptr;
+                upload_slots_ = 0;
+                pressure = true;
             }
             transfer = transfer_slots_[0];
         }
@@ -630,7 +650,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 ++count;
                 continue;
             }
-            if (room >= keep && core::cuda_malloc_bytes(c.bytes) <= room - keep) {
+            if (!pressure && room >= keep && core::cuda_malloc_bytes(c.bytes) <= room - keep) {
                 auto* dst = static_cast<uint8_t*>(device_buf(c.bytes));
                 if (dst) {
                     room = pool_room();
