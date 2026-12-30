@@ -89,7 +89,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         plan_rows_ = 0;
     } else if (g.native) {
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
-        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
+        q8_ = c.take<uint8_t>(g.exl3 ? 2 * C * std::max({F, E, qd}) : prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
     } else if (!has_stq && prompt_i8()) {
         w8_ = c.take<int8_t>(std::max(std::max(F, 2 * qd + 2 * kd) * E, E * std::max(F, qd)));
@@ -134,7 +134,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         stq_ = StqPromptScratch{};
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
-    if (use_draft) {
+    if (use_draft && g.exl3) {
+        dact_ = c.take<uint16_t>(C * E);
+        dacc_ = c.take<float>(C * E);
+        cpos_ = c.take<int32_t>(C * 3);
+    } else if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
         // card has the next chunk's attention there then, and a later card keeps taps in wb_.
         Carve dead{c.base, qp_at};
@@ -204,14 +208,14 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (m.geo().native) {
+    if (m.geo().native && !m.geo().exl3) {
         mmq_ = std::make_unique<prefill::mmq::Context>();
         if (!mmq_->reserve_fixup()) {
             err = "cannot reserve GGUF prompt MMQ workspace";
             return false;
         }
     }
-    if (use_draft) {
+    if (use_draft && !m.geo().exl3) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -406,6 +410,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    if (w.exl3()) return exl3_dense(w.type, w.exl3_weight(st), act, true, y, (int) ld, rows, (int) w.K, (int) w.rows, q8_, st);
     const uint16_t* wb = wb_;
     if (w.type == 30) wb = reinterpret_cast<const uint16_t*>(w.w);
     else if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
@@ -599,7 +604,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int grid = g.hierarchical ? prompt_chunk(g) : ((rows + 7) & ~7);
     const int shift = g.hierarchical ? (int) (pos0 % grid) : 0;
     int32_t* ids = ids_;
-    if (g.native) {
+    if (g.native && !g.exl3) {
         prefill::mmq::iota(ids_, grid + 1, st);
         if (g.hierarchical && shift) {
             prefill::mmq::iota(ids_ + grid, grid + 1, st);
@@ -610,6 +615,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
+        if (mat.exl3()) return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K, (int) mat.rows, q8_, st);
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
         float* dst = packed && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {

@@ -15,6 +15,8 @@
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
+#include "basalt/models/museglimmer/exl3.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
@@ -48,7 +50,7 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.geo.native || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
+    if (!lone || (pack.geo.native && !pack.geo.exl3) || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
     return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 
@@ -107,6 +109,10 @@ struct Mat {
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
     bool native() const { return type != 45; }
+    bool exl3() const { return exl3_type(type); }
+    const void* host_source = nullptr;
+    void* transfer = nullptr;
+    const void* exl3_weight(cudaStream_t stream) const;
 };
 
 // A fixed address for each cached projection, including across replays of captured graphs.
@@ -269,7 +275,12 @@ public:
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
     const Geometry& geo() const { return pack_.geo; }
+    int upload_slots() const { return upload_slots_; }
+    void prefetch_down(const LayerWeights& w, int slot, cudaStream_t compute) const;
+    Mat ready_down(const LayerWeights& w, int slot, cudaStream_t compute) const;
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    bool open_token_rows(const std::string& path, std::string& err);
+    void token_rows(const int32_t* tokens, int rows, float* out, cudaStream_t stream, bool norm) const;
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
@@ -364,6 +375,21 @@ private:
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
+    // A single compute stream serializes the ID transfer, host gather and mapped read.
+    struct TokenRows {
+        const uint16_t* table;
+        int32_t* ids;
+        uint16_t* buffer;
+        int rows, width, vocab;
+    };
+    platform::MappedFile token_map_;
+    std::vector<TokenRows> token_gathers_;
+    cudaStream_t weight_stream_ = nullptr;
+    cudaEvent_t weight_free_[2]{}, weight_ready_[2]{};
+    void* transfer_slots_[2]{};
+    int upload_slots_ = 0;
+    uint8_t* projection_slab_ = nullptr;
+    size_t slab_remaining_ = 0;
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
@@ -400,6 +426,7 @@ private:
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
+    if (g.exl3) return m.token_rows(tokens, rows, out, static_cast<cudaStream_t>(stream), norm);
     if (em.native()) embedding_rows(em, tokens, rows, g.rms_eps, out, static_cast<cudaStream_t>(stream), norm);
     else if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);

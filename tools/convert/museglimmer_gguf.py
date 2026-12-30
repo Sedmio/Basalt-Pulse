@@ -1,5 +1,4 @@
 """Pack Muse Glimmer 1.5 GGUFs. Keep the text and draft projections in their source block formats."""
-import hashlib
 import json
 from pathlib import Path
 
@@ -225,9 +224,9 @@ def verify(path, plan):
     meta = json.loads(m.read("meta"))
     kv = meta["gguf_kv"]
     check(meta["arch"] == "museglimmer" and dict(kv, **{"general.name": plan.kv["general.name"]}) == plan.kv,
-          "metadata differs from source GGUF")
+          "metadata differs from the source")
     tensors = meta["tensors"]
-    check(set(tensors) == {item[0] for item in plan.items}, "tensor set differs from source GGUF")
+    check(set(tensors) == {item[0] for item in plan.items}, "tensor set differs from the source")
     file, base, length = m.at("gguf")
     with open(file, "rb") as f:
         for name, ty, tid, shape, size, fn, _ in plan.items:
@@ -235,10 +234,8 @@ def verify(path, plan):
             check((t["type"], t["type_id"], t["shape"], t["bytes"]) == (ty, tid, shape, size)
                   and 0 <= t["offset"] <= length - size, f"{name}: invalid tensor descriptor")
             f.seek(base+t["offset"])
-            h = hashlib.sha256()
             for chunk in fn().chunks:
-                h.update(chunk)
-            check(hashlib.sha256(f.read(size)).digest() == h.digest(), f"{name}: differs from source GGUF")
+                check(f.read(len(chunk)) == chunk, f"{name}: differs from the source")
     print(f"verified {len(tensors)} tensors and {len(m.names())} section checksums")
 
 

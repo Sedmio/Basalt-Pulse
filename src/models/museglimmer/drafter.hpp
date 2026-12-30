@@ -33,7 +33,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
-    const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    Mat conv_a, conv_f;  ///< BF16 or EXL3 [4 E / group][E] convolution projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -192,9 +192,11 @@ struct DraftOps {
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
+            const Mat& m = k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f;
+            if (m.exl3()) return native_product(m, a, y, R, ws, s);
             c.fmt = kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
-            c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+            c.m[0] = {m.w, dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
             if (m.native()) return native_product(m, a, y, R, ws, s);

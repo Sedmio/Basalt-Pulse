@@ -21,6 +21,7 @@
     python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --no-vision --out TEXT.basalt
     python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --hf-dir MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--workers N]
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --exl3 MUSE_GLIMMER_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--dry-run] [--name NAME] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
 
@@ -119,6 +120,13 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
   --vision-from DIR  with a BF16 checkpoint: the vision tower taken from the NVFP4 release in DIR, every byte as
                      released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
                      --vision-from DIR
+
+From an EXL3 checkpoint of Muse Glimmer 1.5 (no --sections-from; tools/convert/checkpoint_museglimmer_exl3.py)
+  --exl3 DIR         the text model: every EXL3 matrix keeps its trellis and scale vectors byte for byte, the embedding its
+                     BF16 rows; norms F32. Metadata and tokenizer from DIR. No vision
+  --drafter DIR      its DFlash 2 drafter, an EXL3 checkpoint too (model.safetensors), as dflash.* tensors
+  --dry-run          print the sections' sizes; writes nothing
+  --verify PACK      with --exl3 DIR (and the same --drafter DIR): compare every tensor of PACK with the checkpoint's
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -587,11 +595,7 @@ def convert(a) -> None:
         gc.collect()
         die(err)
     if dry:
-        end = w.pos
-        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
-        for name, off, size, _ in w.entries:
-            print(f"         {name:<28} {off:>16} {size:>16}")
-        print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
+        w.report(out)
         return
     S.publish_pack(partial, out, a.force)
     total = out.stat().st_size
@@ -618,6 +622,16 @@ def main():
                      or source_architecture(Path(a.gguf[0])) != "hy_v4_flash"):
         ap.error("--engram requires a Hy4.1-flash GSQ-RCO --gguf")
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    if a.exl3 and checkpoint_model_type(Path(a.exl3)) == "muse_glimmer":
+        takes = {"exl3", "drafter", "out", "name", "workers", "force", "dry_run", "verify", "max_part_gb", "trunk_bf16"}
+        if bool(a.out) == bool(a.verify) or (a.verify and a.dry_run) \
+                or any(v != ap.get_default(k) for k, v in vars(a).items() if k not in takes):
+            ap.error("a Muse Glimmer --exl3 takes --out or --verify, with --drafter, --name, --dry-run and --force")
+        if a.drafter and not Path(a.drafter).is_dir():
+            ap.error(f"missing input: {a.drafter}")
+        import checkpoint_museglimmer_exl3 as GX
+        GX.build(a, Job, fingerprint, die)
+        return
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:

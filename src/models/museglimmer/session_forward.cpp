@@ -5,8 +5,30 @@
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include <stdexcept>
 
 namespace basalt::models::museglimmer {
+
+// Join the upload before using the matrix. Both event edges remain in captured graphs.
+void MuseGlimmerModel::prefetch_down(const LayerWeights& w, int slot, cudaStream_t compute) const {
+    if (cudaEventRecord(weight_free_[slot], compute) != cudaSuccess ||
+        cudaStreamWaitEvent(weight_stream_, weight_free_[slot], 0) != cudaSuccess)
+        throw std::runtime_error("cannot start the EXL3 upload");
+    Mat m = w.down;
+    m.transfer = transfer_slots_[slot];
+    m.exl3_weight(weight_stream_);
+    if (cudaEventRecord(weight_ready_[slot], weight_stream_) != cudaSuccess)
+        throw std::runtime_error("cannot record the EXL3 upload");
+}
+
+Mat MuseGlimmerModel::ready_down(const LayerWeights& w, int slot, cudaStream_t compute) const {
+    if (cudaStreamWaitEvent(compute, weight_ready_[slot], 0) != cudaSuccess)
+        throw std::runtime_error("cannot join the EXL3 upload");
+    Mat m = w.down;
+    m.w = static_cast<const uint8_t*>(transfer_slots_[slot]);
+    m.transfer = nullptr;
+    return m;
+}
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
@@ -309,9 +331,24 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
         }
     }
+    // Queue mapped down projections in layer order. A slot may be refilled
+    // only after its preceding product has finished reading the buffer.
+    const int slots = m_.upload_slots();
+    int next_upload = l0, slot = 0;
+    const auto schedule = [&](int dst) {
+        while (next_upload < l1) {
+            const auto& w = m_.layer(next_upload++);
+            if (w.down.transfer) {
+                m_.prefetch_down(w, dst, st);
+                break;
+            }
+        }
+    };
+    for (int i = 0; i < slots; ++i) schedule(i);
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
+        const bool prefetched = slots && w.down.transfer;
         Prep p;
         p.q = x.qg;
         float* gate = x.qg + qd;
@@ -421,7 +458,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else if (g_.native) {
             native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            product(x, prefetched ? m_.ready_down(w, slot, st) : w.down, x.mlp, E, rows, x.act_h, st);
+            if (prefetched) {
+                schedule(slot);
+                slot = (slot + 1) % slots;
+            }
         } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;

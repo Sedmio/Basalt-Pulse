@@ -124,6 +124,7 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
     uint64_t w = 0;
     for (const uint64_t lb : packed_layer_weight_bytes(pack)) w += lb;
     for (const auto& [name, t] : pack.tensors) {
+        if (g.exl3 && name == "token_embd.weight") continue;   // file-backed token rows
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
         const int l = parse_blk_layer(name);
         if (l >= 0 && l < g.n_layers) continue;   // counted in packed_layer_weight_bytes

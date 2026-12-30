@@ -90,6 +90,16 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
                       n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
+    // A shorter match needs corroboration from the draft. The target still checks every candidate.
+    if (greedy && !constrained && most > neural && k >= neural &&
+        std::equal(sbuf_.begin(), sbuf_.begin() + std::min({n_draft_, k, sfx_match < 16 ? 3 : 1}), drafts_.begin())) {
+        const int rows = rt_.session().greedy_copy_rows(sfx_match, std::min(k + 1, most));
+        if (rows > neural && rows <= most && rows <= k + 1) {
+            T = rows;
+            from_sfx = true;
+            return;
+        }
+    }
     const bool sampled = sampled_copies();
     const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
     const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
