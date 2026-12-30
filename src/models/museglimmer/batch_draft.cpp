@@ -203,12 +203,33 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
         }
     }
-    if (tree) cudaMemcpyAsync(first.ds_->tree_h, first.ds_->tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+    if (tree) {
+        DraftState& ds = *first.ds_;
+        const auto& sampling = first.sampling_;
+        // The schedule, including lookup and truncation, sees only the
+        // fixed tree. Draw an alternative labeling in the same stream
+        // while the preceding answer tokens are being delivered.
+        if (solo && ds.samples && d.pairs && sampling.draw_drafts && !sampling.greedy && sampling.temperature > 0.f) {
+            ds.sample_seed = sampling.seed;
+            ds.sample_pos = pos[act[0].slot];
+            sample_tree(ds.tree, d.lp, d.pairs, sampling.seed, ds.sample_pos, sampling.temperature, ds.samples, s);
+            if (cudaMemcpyAsync(ds.ids_h, ds.samples->tokens, B * sizeof(int32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: cannot read sampled tree"};
+        }
+        cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+    }
     cudaEventRecord(sh.draft_done, s);
     // each session's draft_end syncs its own stream: it waits for the passes
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    // Submit queued verification inputs before the caller writes out
+    // the previous tokens. A pending stream is the expected result.
+    if (solo && g_.exl3) {
+        const auto status = cudaStreamQuery(s);
+        if (status != cudaSuccess && status != cudaErrorNotReady)
+            return {model::Status::Error, "museglimmer: cannot submit drafter"};
+    }
     for (const Block& b : act) {
         DraftState& ds = *ss[b.slot]->ds_;
         ds.pending = b.drafts;

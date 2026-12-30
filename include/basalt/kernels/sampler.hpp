@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "basalt/kernels/draft_rejection.hpp"
+
 namespace basalt::kernels {
 
 // The sampled list: top_k as given, 0 (off) or more than the vocabulary the whole vocabulary.  The top_k kernels keep
@@ -89,6 +91,11 @@ struct SamplerParams {
     const float* q_p = nullptr;
     int q_n = 0;
     int n_drawn = 0;
+    // A tree has one q row per parent. Its children were actually drawn
+    // without replacement from that row. The verification prefix is fixed
+    // independently of those draws. A null order keeps the single-draft path.
+    const DraftChildren* q_order = nullptr;
+    int q_tree_rows = 0;
 };
 
 // Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and

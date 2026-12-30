@@ -262,18 +262,33 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         const float* qp = p.q_p + (size_t) t * p.q_n;
         const double* er = e + (size_t) t * n_vocab;
         const int* irow = ids + (size_t) t * n_vocab;
-        double qd = 0.0;
-        for (int j = 0; j < qn; ++j)
-            if (qi[j] == d) { qd = (double) qp[j]; break; }
-        const double pd = (r.dpos < r.n_keep) ? (er[r.dpos] / r.total2) : 0.0;
-        const float keep = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxKeep);
-        if (qd > 0.0 && r.dpos < r.n_keep && (pd >= qd || (double) keep * qd < pd)) {
-            pick_id = irow[r.dpos];
+        const bool siblings = p.q_order && qn > 0 && qn <= kProposalTop;
+        double removed[kProposalTop];
+        int accepted = -1;
+        if (siblings) {
+            const int j = accept_child(p.q_order[t], p.q_tree_rows, qp, qn, [&](int rank) {
+                const int pos = r.qpos_arr[rank];
+                return pos >= 0 && pos < r.n_keep ? er[pos] / r.total2 : 0.;
+            }, [&](int i) {
+                return (double) philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxTreeKeep + i);
+            }, removed);
+            if (j >= 0) accepted = qi[j];
         } else {
+            double qd = 0.0;
+            for (int j = 0; j < qn; ++j)
+                if (qi[j] == d) { qd = (double) qp[j]; break; }
+            const double pd = (r.dpos < r.n_keep) ? (er[r.dpos] / r.total2) : 0.0;
+            const float keep = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxKeep);
+            if (qd > 0.0 && r.dpos < r.n_keep && (pd >= qd || (double) keep * qd < pd)) accepted = irow[r.dpos];
+        }
+        if (accepted >= 0) {
+            pick_id = accepted;
+        } else {
+            const auto debit = [&](int j) { return siblings ? removed[j] : (double) qp[j]; };
             double overlap = 0.0;
             for (int j = 0; j < qn; ++j) {
                 const int pos = r.qpos_arr[j];
-                if (pos >= 0 && pos < r.n_keep) overlap += fmin(er[pos] / r.total2, (double) qp[j]);
+                if (pos >= 0 && pos < r.n_keep) overlap += fmin(er[pos] / r.total2, debit(j));
             }
             const double mass = 1.0 - overlap;
             if (mass > 0.0) {
@@ -284,7 +299,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                     double ov = 0.0;
                     for (int j = 0; j < qn; ++j) {
                         const int pos = r.qpos_arr[j];
-                        if (pos >= 0 && pos < clo) ov += fmin(er[pos] / r.total2, (double) qp[j]);
+                        if (pos >= 0 && pos < clo) ov += fmin(er[pos] / r.total2, debit(j));
                     }
                     return pre[(size_t) t * kWideChunks + c] / r.total2 - ov;
                 };
@@ -301,7 +316,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                     const double pi_v = er[i] / r.total2;
                     double qi_v = 0.0;
                     for (int j = 0; j < qn; ++j)
-                        if (r.qpos_arr[j] == i) { qi_v = (double) qp[j]; break; }
+                        if (r.qpos_arr[j] == i) { qi_v = debit(j); break; }
                     const double rv = fmax(pi_v - qi_v, 0.0);
                     if (rv <= 0.0) continue;
                     cum += rv;
@@ -460,6 +475,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         pr.n_drawn = p.n_drawn > t0 ? (p.n_drawn - t0) : 0;
         if (pr.n_drawn > 0) {
             pr.drafts = p.drafts + t0;
+            if (p.q_order) pr.q_order = p.q_order + t0;
             pr.q_ids = p.q_ids + (size_t) t0 * p.q_n;
             pr.q_p = p.q_p + (size_t) t0 * p.q_n;
         }

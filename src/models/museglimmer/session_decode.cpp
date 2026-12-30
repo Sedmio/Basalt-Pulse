@@ -60,8 +60,15 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     while (N < most && r.tokens[N] == tr.tokens[N]) ++N;
     bool chain = true;   // a chain of nodes is a plain window (with whatever follows it)
     for (int t = 1; t < N && chain; ++t) chain = tr.parent[t] == t - 1;
-    if (N < 2 || chain) return false;
-    const int32_t* tok = tr.tokens;
+    const bool sampled = N == r.n_tokens && r.drawn_drafts && r.sampling && r.sampling->draw_drafts &&
+                         !r.sampling->greedy && r.sampling->temperature > 0.f && ds_->samples &&
+                         ds_->sample_pos == r.pos && ds_->sample_seed == r.sampling->seed;
+    if (N < 2 || (chain && !sampled)) return false;
+    if (sampled && ds_->ids_h[0] != tr.tokens[0]) {
+        res = {model::Status::Error, "museglimmer: invalid sampled proposal"};
+        return true;
+    }
+    const int32_t* tok = sampled ? ds_->ids_h : tr.tokens;
     const int32_t* par = tr.parent;
     const int32_t* dep = tr.depth;
     const int E = g_.n_embd;
@@ -82,7 +89,8 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots,
+                            sampled ? ds_->samples : nullptr);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;

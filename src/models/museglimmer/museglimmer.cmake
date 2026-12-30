@@ -1,5 +1,5 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
-add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/exl3.cu src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
+add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/proposal.cu src/models/museglimmer/kernels/exl3.cu src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu src/models/museglimmer/kernels/prompt_i8.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -18,6 +18,11 @@ include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
 if(BUILD_TESTING)
+  add_executable(museglimmer_proposal_test tests/models/museglimmer/proposal_test.cpp)
+  target_include_directories(museglimmer_proposal_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(museglimmer_proposal_test PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_proposals COMMAND museglimmer_proposal_test)
+  set_tests_properties(museglimmer_proposals PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(museglimmer_exl3_test tests/models/museglimmer/exl3_test.cu)
   target_link_libraries(museglimmer_exl3_test PRIVATE museglimmer_kernels)
   basalt_gpu_test(NAME museglimmer_exl3 COMMAND museglimmer_exl3_test)

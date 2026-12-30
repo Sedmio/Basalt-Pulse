@@ -19,6 +19,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/proposal.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -121,7 +122,12 @@ struct DraftState {
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
 
+    SampledTree* samples = nullptr;
+    int64_t sample_pos = -1;
+    uint64_t sample_seed = 0;
+
     void clear_offer() {
+        sample_pos = -1;
         pending = 0;
         tree_ready = false;
         tree_offered = 0;

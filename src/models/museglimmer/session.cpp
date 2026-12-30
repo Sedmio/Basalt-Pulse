@@ -109,6 +109,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     }
 }
 
+bool sampled_tree_space(const Geometry& g) {
+    return g.exl3 && g.draft.top_k == bk::kProposalTop && g.draft.block <= kSampleRows;
+}
+
 // A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its drafts (its rings are in
 // the session's fixed region of the pool).
 template <class A>
@@ -122,7 +126,8 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
     ds->blk = (int32_t*) a(4 * kRows * 4);
     ds->ids = (int32_t*) a(kRows * 4);
     ds->conf = (float*) a(kRows * 4);
-    ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
+    // Keep the offer alive across verification without another allocation.
+    ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree) + (sampled_tree_space(g) ? sizeof(SampledTree) : 0));
     ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
 }
 
@@ -364,6 +369,7 @@ bool Session::init(std::string& err) {
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
+        if (sampled_tree_space(g_)) ds_->samples = reinterpret_cast<SampledTree*>(ds_->tree + 1);
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
