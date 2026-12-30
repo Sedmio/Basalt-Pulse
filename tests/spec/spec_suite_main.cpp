@@ -3,6 +3,7 @@
 int run_suffix_drafter_test();
 int run_controller_test();
 int run_draft_policy_test();
+int run_draft_rejection_test();
 int run_wide_copy_test();
 
 int main(int argc, char** argv) {
@@ -11,5 +12,6 @@ int main(int argc, char** argv) {
         {"controller", run_controller_test},
         {"draft_policy", run_draft_policy_test},
         {"wide_copy", run_wide_copy_test},
+        {"draft_rejection", run_draft_rejection_test},
     }, argc, argv);
 }

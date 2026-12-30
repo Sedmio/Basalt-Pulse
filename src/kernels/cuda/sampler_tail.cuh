@@ -51,27 +51,30 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 // A stochastic tree proposes a list of siblings at each parent. The
 // order is independent of the target draw and of every keep uniform.
 template<class Prob>
-__device__ __noinline__ int sibling_pick(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int pick) {
+__device__ __forceinline__ int sibling_pick(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int pick) {
     const auto& order = p.q_order[t];
     if (!order.node[0] || order.node[0] >= p.q_tree_rows) return pick;
     const auto* qi = p.q_ids + (size_t) t * p.q_n;
     const auto* qp = p.q_p + (size_t) t * p.q_n;
     const auto counter = row_counter(p, t), seed = row_seed(p, t);
-    double removed[kProposalTop];
-    const int accepted = accept_child(order, p.q_tree_rows, qp, p.q_n, [&](int j) {
+    double scale = 0.;
+    const auto target = [&](int j) {
         for (int i = 0; i < n; ++i) if (ids[i] == qi[j]) return (double) prob(i);
         return 0.;
-    }, [&](int i) { return (double) philox_uniform(seed, counter, kPhiloxTreeKeep + i); }, removed);
+    };
+    const int accepted = accept_child(order, p.q_tree_rows, qp, p.q_n, target, [&](int i) {
+        return (double) philox_uniform(seed, counter, kPhiloxTreeKeep + i);
+    }, scale);
     if (accepted >= 0) return qi[accepted];
     double mass = 1.;
-    for (int j = 0; j < p.q_n; ++j) mass -= removed[j];
+    for (int j = 0; j < p.q_n; ++j) mass -= fmin(target(j), scale * qp[j]);
     if (!(mass > 0.)) return pick;
     double threshold = philox_uniform(seed, counter) * mass;
     int last = pick;
     for (int i = 0; i < n; ++i) {
         double remaining = prob(i);
         for (int j = 0; j < p.q_n; ++j)
-            if (qi[j] == ids[i]) { remaining -= removed[j]; break; }
+            if (qi[j] == ids[i]) { remaining -= scale * qp[j]; break; }
         if (!(remaining > 0.)) continue;
         last = ids[i];
         if (threshold < remaining) break;

@@ -263,7 +263,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         const double* er = e + (size_t) t * n_vocab;
         const int* irow = ids + (size_t) t * n_vocab;
         const bool siblings = p.q_order && qn > 0 && qn <= kProposalTop;
-        double removed[kProposalTop];
+        double scale = 1.;
         int accepted = -1;
         if (siblings) {
             const int j = accept_child(p.q_order[t], p.q_tree_rows, qp, qn, [&](int rank) {
@@ -271,7 +271,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                 return pos >= 0 && pos < r.n_keep ? er[pos] / r.total2 : 0.;
             }, [&](int i) {
                 return (double) philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxTreeKeep + i);
-            }, removed);
+            }, scale);
             if (j >= 0) accepted = qi[j];
         } else {
             double qd = 0.0;
@@ -284,7 +284,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         if (accepted >= 0) {
             pick_id = accepted;
         } else {
-            const auto debit = [&](int j) { return siblings ? removed[j] : (double) qp[j]; };
+            const auto debit = [&](int j) { return scale * qp[j]; };
             double overlap = 0.0;
             for (int j = 0; j < qn; ++j) {
                 const int pos = r.qpos_arr[j];

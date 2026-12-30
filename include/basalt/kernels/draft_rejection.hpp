@@ -21,21 +21,21 @@ struct DraftChildren {
 #define BASALT_REJECT_HD
 #endif
 
-// Sample siblings without replacement. Each rejection removes the overlap
-// of the current target and the conditional proposal. Keep that overlap in
-// the original units of p so the full vocabulary only needs one final scan.
-// The target callback gives the filtered probability at a proposal rank.
-// The draw callback uses a distinct keep uniform for every sibling.
+// Sample siblings without replacement. After each rejected proposal
+// subtract q scaled to the current residual mass and clamp at zero.
+// Each rejected token has zero probability at that point. Removing it
+// from later proposals therefore changes only their normalizer.
+//
+// Consequently the remaining mass of token j is max(0, p[j] - s*w[j])
+// for a single running scale s, even for the removed tokens. No per-lane
+// arrays or full-vocabulary renormalizations are needed.
 template<class Target, class Keep>
 BASALT_REJECT_HD inline int accept_child(const DraftChildren& list, int width, const float* weights, int count,
-                                         Target target, Keep keep, double* removed) {
+                                         Target target, Keep keep, double& scale) {
     double mass = 1.;
-    double left[kProposalTop];
+    scale = 0.;
+    if (count < 1 || count > kProposalTop) return -1;
     unsigned used = 0;
-    for (int j = 0; j < count; ++j) {
-        removed[j] = 0.;
-        left[j] = target(j);
-    }
     for (int i = 0; i < count && list.node[i] && list.node[i] < width; ++i) {
         const int chosen = list.rank[i];
         double sum = 0.;
@@ -44,19 +44,17 @@ BASALT_REJECT_HD inline int accept_child(const DraftChildren& list, int width, c
         if (chosen >= count || (used & (1u << chosen)) || !(sum > 0.) || !(weights[chosen] > 0.)) break;
         const double factor = mass / sum;
         const double q = weights[chosen] * factor;
-        if (left[chosen] >= q || keep(i) * q < left[chosen]) return chosen;
+        const double left = target(chosen) - scale * weights[chosen];
+        if (left >= q || keep(i) * q < left) return chosen;
+        used |= 1u << chosen;
+        scale += factor;
         double overlap = 0.;
         for (int j = 0; j < count; ++j) {
-            if (used & (1u << j)) continue;
-            const double take = weights[j] * factor;
-            const double delta = take < left[j] ? take : left[j];
-            removed[j] += delta;
-            left[j] -= delta;
-            overlap += delta;
+            const double p = target(j), take = weights[j] * scale;
+            overlap += take < p ? take : p;
         }
-        mass -= overlap;
+        mass = 1. - overlap;
         if (!(mass > 0.)) break;
-        used |= 1u << chosen;
     }
     return -1;
 }
