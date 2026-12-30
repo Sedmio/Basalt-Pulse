@@ -86,6 +86,10 @@ public:
     }
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&,
                     program::CommonOptions& o, int& code) const override {
+        if (row.id == model::Flag::prompt_int8) {
+            o.prompt_int8 = true;
+            return true;
+        }
         if (row.id != model::Flag::draft_accept_ratio) return false;
         if (!std::isfinite(value.real) || !(value.real > 0. && value.real <= 1.)) {
             basalt::log::error("basalt museglimmer", "--draft-accept-ratio requires a number greater than 0 and at most 1");
@@ -97,8 +101,11 @@ public:
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.prompt_int8)
+            o.lossy.push_back({"--prompt-int8", "--prompt-int8 uses approximate EXL3 prompt projections. This can change later answers."});
         if (o.draft_accept_ratio < 1.)
-            basalt::log::warn("basalt museglimmer", "approximate greedy prose enabled with --draft-accept-ratio %.6g", o.draft_accept_ratio);
+            o.lossy.push_back({"--draft-accept-ratio", "--draft-accept-ratio " + std::to_string(o.draft_accept_ratio) +
+                                                       " allows a near-tied draft to change greedy prose."});
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         if (!o.ablate_file.empty()) {
             uint64_t bytes = 0;

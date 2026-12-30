@@ -39,7 +39,11 @@ void exl3_draft_product(int type, const void* weight, const void* input, float* 
                         int k, int rows, void* scratch, void* stream,
                         const void* up = nullptr, void* activated = nullptr);
 
+// The optional INT8 path is only for full, non-final FP32 input
+// chunks selected by PromptPath. Its packed input and row scales fit
+// inside the same scratch. All other callers use the FP32 accumulator.
 // Scratch holds tokens * k halves, then tokens * (padded - rows) floats. Input is contiguous BF16 or float, output is strided float.
 void exl3_dense(int type, const void* weight, const void* input, bool bf16, float* output, int ld, int tokens,
-                int k, int rows, void* scratch, void* stream, float multiplier = 1.f, float softcap = 0.f, Exl3Tail resident = {});
+                int k, int rows, void* scratch, void* stream, float multiplier = 1.f, float softcap = 0.f,
+                Exl3Tail resident = {}, bool prompt_int8 = false);
 }  // namespace basalt::models::museglimmer

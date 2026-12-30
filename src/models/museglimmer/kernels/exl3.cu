@@ -187,8 +187,8 @@ __device__ __forceinline__ float draft_warp_max(float a) {
 
 // The pairs in the loader's layout are four input tiles apart. Keep both
 // words of one lane's MMA operand together, with token rows contiguous.
-template<int K, int Warps>
-__global__ void draft_rotate(const Four<__nv_bfloat16>* x, const half* sa, const half* sb,
+template<int K, int Warps, class Scalar>
+__global__ void rotate_i8(const Four<Scalar>* x, const half* sa, const half* sb,
                              int8_t* codes, float* scales, int tokens) {
     constexpr int groups = K / 128, iters = (groups + Warps - 1) / Warps;
     const int row = blockIdx.x, w = threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -254,11 +254,11 @@ __device__ __forceinline__ void dot32(int (&d)[4], const uint32_t (&a)[4], const
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
 }
 
-// One CTA writes two adjacent output tiles of all the proposal rows.
+// One CTA writes two adjacent output tiles of the current row group.
 // All four partial sums are integral until their final reduction.
 template<int K2, int Groups>
-__device__ __forceinline__ void draft_mm(int block, const uint4* weights, const uint2* x, const float* scales,
-                                          float* y, int k, int rows, int tokens) {
+__device__ __forceinline__ void i8_tile_product(int block, const uint4* weights, const uint2* x, const float* scales,
+                                          float* y, int k, int ld, int tokens, int first_token = 0, int origin = 0) {
     constexpr int words = 4 * K2, warps = 4;
     union __align__(16) Storage {
         uint32_t tile[warps][2][4 * words];
@@ -266,7 +266,7 @@ __device__ __forceinline__ void draft_mm(int block, const uint4* weights, const 
     };
     __shared__ Storage s;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, n = k / 128;
-    const uint4* src = weights + (size_t(block) * warps + warp) * n * 4 * K2;
+    const uint4* src = weights + (size_t(block - origin) * warps + warp) * n * 4 * K2;
     const auto load = [&](int slot, int j) {
         if (lane < 4 * K2) sq::cp_async_cg_16(reinterpret_cast<uint4*>(s.tile[warp][slot]) + lane, src + j * 4 * K2 + lane);
     };
@@ -283,7 +283,7 @@ __device__ __forceinline__ void draft_mm(int block, const uint4* weights, const 
         uint2 input[Groups];
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
-            const int row = min(tokens - 1, g * 8 + (lane >> 2));
+            const int row = min(tokens - 1, first_token + g * 8 + (lane >> 2));
             input[g] = __ldg(x + ((j * warps + warp) * tokens + row) * 4 + (lane & 3));
         }
 #pragma unroll
@@ -310,7 +310,7 @@ __device__ __forceinline__ void draft_mm(int block, const uint4* weights, const 
 #pragma unroll
             for (int d = 0; d < 4; ++d) s.sums[warp][z][d][lane] = acc[g][z][d];
         __syncthreads();
-        const int row = 8 * g + 2 * (lane & 3) + (warp & 1);
+        const int row = first_token + 8 * g + 2 * (lane & 3) + (warp & 1);
         if (row >= tokens) continue;
 #pragma unroll
         for (int z = 0; z < 2; ++z) {
@@ -318,7 +318,7 @@ __device__ __forceinline__ void draft_mm(int block, const uint4* weights, const 
 #pragma unroll
             for (int j = 0; j < warps; ++j) v += s.sums[j][z][warp][lane];
             const int out = 32 * block + 16 * z + (lane >> 2) + (warp / 2) * 8;
-            y[row * rows + out] = float(v) * scales[row];
+            y[row * ld + out] = float(v) * scales[row];
         }
     }
 }
@@ -327,8 +327,47 @@ template<int K2, int Groups>
 __global__ void __launch_bounds__(128, 4) draft_dense(const void* a, const void* b, const uint2* x, const float* scales,
                                                      float* y, int k, int rows, int tokens) {
     const int z = blockIdx.y;
-    draft_mm<K2, Groups>(blockIdx.x, static_cast<const uint4*>(z ? b : a), x + z * tokens * k / 8,
+    i8_tile_product<K2, Groups>(blockIdx.x, static_cast<const uint4*>(z ? b : a), x + z * tokens * k / 8,
                          scales + z * tokens, y + z * rows * tokens, k, rows, tokens);
+}
+
+// Large prompt projections can span both transfer buffers and
+// a resident suffix. Block coordinates stay relative to the full output.
+template<int K2>
+__global__ void __launch_bounds__(128, 3) prompt_i8_dense(const uint4* weight, const uint2* x, const float* scales,
+                                                         float* y, int k, int ld, int tokens, Exl3Tail tail) {
+    const int first = tail.first_row / 32;
+    const bool cached = tail.data && int(blockIdx.x) >= first;
+    const auto* part = cached ? static_cast<const uint4*>(tail.data) : weight;
+    i8_tile_product<K2, 8>(blockIdx.x, part, x, scales, y, k, ld, tokens, blockIdx.y * 64, cached ? first : 0);
+}
+
+template<class Scalar>
+void prepare_i8(const void* input, const half* a, const half* b, int8_t* q, float* scales, int k, int tokens, cudaStream_t st) {
+    const int matrices = b ? 2 : 1;
+    const auto pre = [&]<int K, int Warps>() {
+        rotate_i8<K, Warps><<<dim3(tokens, matrices), Warps * 32, 0, st>>>(
+            static_cast<const Four<Scalar>*>(input), a, b, q, scales, tokens);
+    };
+    switch (k) {
+    case 256: pre.template operator()<256, 2>(); break;
+    case 4096: pre.template operator()<4096, 8>(); break;
+    case 6656: pre.template operator()<6656, 13>(); break;
+    case 19968: pre.template operator()<19968, 13>(); break;
+    default: basalt::throw_invalid("museglimmer: unsupported INT8 projection width");
+    }
+}
+
+template<class Launch>
+void dispatch_i8(int type, const Launch& run) {
+    switch (type - 160) {
+    case 3: run.template operator()<3>(); break;
+    case 4: run.template operator()<4>(); break;
+    case 5: run.template operator()<5>(); break;
+    case 6: run.template operator()<6>(); break;
+    case 7: run.template operator()<7>(); break;
+    case 8: run.template operator()<8>(); break;
+    }
 }
 
 template<bool Head>
@@ -507,7 +546,7 @@ void exl3_reorder_bounded(int type, void* data, int k, int rows, void* scratch, 
 }
 
 void exl3_dense(int type, const void* weight, const void* input, bool bf16, float* output, int ld, int tokens,
-                int k, int rows, void* scratch, void* stream, float multiplier, float softcap, Exl3Tail resident) {
+                int k, int rows, void* scratch, void* stream, float multiplier, float softcap, Exl3Tail resident, bool prompt_int8) {
     if (!exl3_type(type) || k <= 0 || k % 128 || rows <= 0 || tokens <= 0 || ld < rows)
         basalt::throw_invalid("museglimmer: invalid EXL3 product");
     const int padded = exl3_padded(rows);
@@ -518,6 +557,19 @@ void exl3_dense(int type, const void* weight, const void* input, bool bf16, floa
     const auto* last = resident.data ? static_cast<const uint32_t*>(resident.data) : w;
     const auto* suh = reinterpret_cast<const half*>(last + size_t(k) * (padded - resident.first_row) * (type - 160) / 64);
     auto st = static_cast<cudaStream_t>(stream);
+    if (prompt_int8 && !bf16 && tokens == 256 && softcap == 0.f && rows == padded &&
+        (k == 4096 || k == 6656 || k == 19968)) {
+        auto* codes = static_cast<int8_t*>(scratch);
+        auto* scales = reinterpret_cast<float*>(codes + tokens * k);
+        prepare_i8<float>(input, suh, nullptr, codes, scales, k, tokens, st);
+        const dim3 grid(rows / 32, tokens / 64);
+        dispatch_i8(type, [&]<int N>() {
+            prompt_i8_dense<N><<<grid, 128, 0, st>>>(static_cast<const uint4*>(weight), reinterpret_cast<uint2*>(codes),
+                                                     scales, output, k, ld, tokens, resident);
+        });
+        output_rows<false><<<dim3(rows / 128, tokens), 128, 0, st>>>(output, nullptr, suh + k, ld, rows, rows, 1.f, 0.f);
+        return;
+    }
     const dim3 pre(k / 128, tokens);
     if (bf16)
         input_rows<<<pre, 128, 0, st>>>(static_cast<const __nv_bfloat16*>(input), suh, static_cast<half*>(scratch), k);
@@ -567,17 +619,7 @@ void exl3_draft_product(int type, const void* weight, const void* input, float* 
     const auto suh = [&](const void* w) {
         return reinterpret_cast<const half*>(static_cast<const uint8_t*>(w) + size_t(k) * rows * (type - 160) / 16);
     };
-    const auto pre = [&]<int K, int Warps>() {
-        draft_rotate<K, Warps><<<dim3(tokens, matrices), Warps * 32, 0, st>>>(
-            static_cast<const Four<__nv_bfloat16>*>(input), suh(weight), up ? suh(up) : nullptr, q, scales, tokens);
-    };
-    switch (k) {
-    case 256: pre.template operator()<256, 2>(); break;
-    case 4096: pre.template operator()<4096, 8>(); break;
-    case 6656: pre.template operator()<6656, 13>(); break;
-    case 19968: pre.template operator()<19968, 13>(); break;
-    default: basalt::throw_invalid("museglimmer: unsupported draft projection width");
-    }
+    prepare_i8<__nv_bfloat16>(input, suh(weight), up ? suh(up) : nullptr, q, scales, k, tokens, st);
     const auto mm = [&]<int N>() {
         const dim3 grid(rows / 32, matrices);
         const auto* x = reinterpret_cast<const uint2*>(q);
@@ -586,14 +628,7 @@ void exl3_draft_product(int type, const void* weight, const void* input, float* 
         else
             draft_dense<N, 1><<<grid, 128, 0, st>>>(weight, up, x, scales, output, k, rows, tokens);
     };
-    switch (type - 160) {
-    case 3: mm.template operator()<3>(); break;
-    case 4: mm.template operator()<4>(); break;
-    case 5: mm.template operator()<5>(); break;
-    case 6: mm.template operator()<6>(); break;
-    case 7: mm.template operator()<7>(); break;
-    case 8: mm.template operator()<8>(); break;
-    }
+    dispatch_i8(type, mm);
     if (up) {
         Bundle b{static_cast<const uint32_t*>(weight), static_cast<const uint32_t*>(up), nullptr, nullptr,
                  k, rows, 0, tokens, type - 160};

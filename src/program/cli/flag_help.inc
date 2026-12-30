@@ -88,6 +88,8 @@
 "                       (GENI requests)\n"
 "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
 "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
+"  --prompt-int8        experimental Glimmer EXL3 signed INT8 tensor-core products on full\n"
+"                       non-final prompt chunks. Faster reads can change later answers. Off by default.\n"
 "  --prompt-tight-staging  on a card short of expert staging room, try to keep a long prompt in chunks\n"
 "                       (one staging layer, or a layer's experts in slices) before decode windows:\n"
 "                       much faster reads, further from the reference\n"

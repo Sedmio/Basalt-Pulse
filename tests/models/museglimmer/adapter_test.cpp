@@ -58,6 +58,19 @@ int main(int argc, char** argv) {
             if (v > 0. && v <= 1.) check(rc == 0 && options.draft_accept_ratio == v, "valid ratio");
             else check(rc == 2, "invalid ratio");
         }
+        check(!options.prompt_int8, "default prefill keeps target precision");
+        row.id = model::Flag::prompt_int8;
+        model::FlagValue on{};
+        rc = 0;
+        check(a->apply_flag(row, on, args, options, rc) && rc == 0 && options.prompt_int8, "opt-in INT8 prefill");
+        options.kv = "int8";
+        check(!a->finish_flags(options).has_value() && options.lossy.size() == 1 &&
+              options.lossy[0].flag == "--prompt-int8", "approximate prefill is reported");
+        program::CommonOptions prose;
+        prose.draft_accept_ratio = .5;
+        prose.kv = "int8";
+        check(!a->finish_flags(prose).has_value() && prose.lossy.size() == 1 &&
+              prose.lossy[0].flag == "--draft-accept-ratio", "approximate decoding is reported");
         int32_t h[] = {200022, 140680, 328, 76976, 200023, 142, 1};
         check(mg::prose_context(h, 7, 1032, mg::kTokenizerSize), "answer text can opt in");
         check(!mg::prose_context(h, 7, 200008, mg::kTokenizerSize), "control anchor stays exact");

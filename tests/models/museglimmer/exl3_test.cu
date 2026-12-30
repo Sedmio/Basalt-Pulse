@@ -27,7 +27,7 @@ static void transform(double* v, int width) {
 
 // Decode the circular bitstream one bit at a time, independently of the GPU window helpers.
 static bool trial(int rate, int k, int n) {
-    constexpr int tokens = 65;
+    constexpr int tokens = 256;
     const int stride = n + 4, padded = mg::exl3_padded(n);
     const size_t bytes = mg::exl3_bytes(160 + rate, k, n);
     std::mt19937 rng(rate);
@@ -40,7 +40,7 @@ static bool trial(int rate, int k, int n) {
     std::vector<__nv_bfloat16> bf(input.size());
     for (int i = 0; i < k; ++i) input[i] = float(int(rng() % 127) - 63) / 32.f;
     for (int i = 0; i < tokens * k; ++i) {
-        input[i] = (i / k == 0 || i / k == 7 || i / k == 16 || i / k == 31 || i / k == 63 || i / k == 64) ? input[i % k] : 0.f;
+        input[i] = (i / k == 0 || i / k == 7 || i / k == 16 || i / k == 31 || i / k == 63 || i / k == 64 || i / k == 129 || i / k == 224 || i / k == 255) ? input[i % k] : 0.f;
         bf[i] = __float2bfloat16(input[i]);
     }
     std::vector<double> x(k), y(padded, 0);
@@ -114,6 +114,31 @@ static bool trial(int rate, int k, int n) {
         std::printf("draft INT8 bits %.1f K=%d N=%d max abs %.7g / max ref %.7g = %.7g\n",
                     rate * 0.5, k, n, max_abs, max_ref, max_abs / max_ref);
         if (max_abs > 0.001 * max_ref + 0.00001) return false;
+    }
+    if (n == padded && (k == 4096 || k == 6656 || k == 19968)) {
+        CHECK(cudaMemcpy(dx, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
+        std::vector<float> full;
+        for (int split : {0, 32, padded}) {
+            const size_t cut = size_t(split) * k * rate / 16;
+            void* suffix = nullptr;
+            if (cut) {
+                CHECK(cudaMalloc(&suffix, bytes - cut));
+                CHECK(cudaMemcpy(suffix, static_cast<const uint8_t*>(dw) + cut, bytes - cut, cudaMemcpyDeviceToDevice));
+            }
+            CHECK(cudaMemset(dy, 0, z.size() * sizeof(float)));
+            mg::exl3_dense(160 + rate, dw, dx, false, dy, stride, tokens, k, n, ds, nullptr, 1.f, 0.f,
+                           {suffix, split}, true);
+            CHECK(cudaMemcpy(z.data(), dy, z.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (suffix) CHECK(cudaFree(suffix));
+            if (!split) full = z;
+            if (full != z) return false;
+        }
+        for (int row = 0; row < tokens; ++row) for (int i = 0; i < stride; ++i) {
+            const bool active = row == 0 || row == 7 || row == 16 || row == 31 || row == 63 || row == 64 || row == 129 || row == 224 || row == 255;
+            const double want = active && i < n ? y8[i] : 0.;
+            const double actual = full[row * stride + i];
+            if (!std::isfinite(actual) || std::abs(want - actual) > 1e-4) return false;
+        }
     }
     std::vector<float> first;
     double worst = 0, scale = 0;
@@ -231,6 +256,7 @@ int main() {
     for (int rate = 3; rate <= 8; ++rate)
         if (!group_trial(rate) || !trial(rate, rate == 4 ? 6656 : 256, rate == 8 ? 192 : 256)) return 1;
     if (!trial(3, 19968, 256) || !trial(6, 4096, 256) || !trial(8, 6656, 256)) return 1;
+    if (!trial(5, 6656, 384) || !trial(7, 6656, 256)) return 1;
     if (!trial(3, 384, 128) || !trial(8, 128, 192)) return 1;
     return 0;
 }

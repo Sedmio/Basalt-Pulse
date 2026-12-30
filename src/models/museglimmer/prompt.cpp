@@ -618,7 +618,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
-        if (mat.exl3()) return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K, (int) mat.rows, q8_, st, 1.f, 0.f, mat.resident);
+        if (mat.exl3()) {
+            // The final chunk is the one that hands its output to the head.
+            const bool integer = m.flags().prompt_int8 && kv_only && rows == prompt_chunk(g);
+            return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K,
+                              (int) mat.rows, q8_, st, 1.f, 0.f, mat.resident, integer);
+        }
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
         float* dst = packed && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {

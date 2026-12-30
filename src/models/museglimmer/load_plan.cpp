@@ -131,6 +131,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (req.prompt_int8 && !pack_.geo.exl3)
+        return {model::Status::Error, core::refuse_settings("--prompt-int8 needs a Muse Glimmer EXL3 pack")};
     adapter::Cost adapter_cost;
     if (!req.adapters.empty()) {   // read before any weight moves
         if (const char* off = no_adapters(pack_, req); off != nullptr) return {model::Status::Error, core::refuse_settings(off)};

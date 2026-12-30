@@ -114,6 +114,7 @@ struct LoadRequest {
     int peer_reserve_mib = 600;       ///< default reserve per peer
     bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
+    bool prompt_int8 = false;         ///< optional integer projections on eligible prompt chunks
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
