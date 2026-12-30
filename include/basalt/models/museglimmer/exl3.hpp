@@ -32,6 +32,13 @@ struct Exl3Tail {
     uint64_t prefix_bytes(int type, int k) const { return uint64_t(first_row) * k * (type - 160) / 16; }
 };
 
+// DFlash only. The optional second matrix fuses SwiGLU and writes
+// BF16 activations. Allocate rows * tokens floats per matrix for the
+// output and tokens * (k + sizeof(float)) bytes per matrix for scratch.
+void exl3_draft_product(int type, const void* weight, const void* input, float* output, int tokens,
+                        int k, int rows, void* scratch, void* stream,
+                        const void* up = nullptr, void* activated = nullptr);
+
 // Scratch holds tokens * k halves, then tokens * (padded - rows) floats. Input is contiguous BF16 or float, output is strided float.
 void exl3_dense(int type, const void* weight, const void* input, bool bf16, float* output, int ld, int tokens,
                 int k, int rows, void* scratch, void* stream, float multiplier = 1.f, float softcap = 0.f, Exl3Tail resident = {});

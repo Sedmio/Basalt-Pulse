@@ -39,9 +39,8 @@ __device__ __forceinline__ uint32_t extract16(uint32_t v, int shift) {
 // The separate weight layout makes that sequence contiguous. Issue the next
 // copy into alternate shared storage while the current one is being decoded.
 template<int K2>
-__device__ __forceinline__ void unpack(const uint32_t* tile, int lane, uint32_t (&a)[4]) {
+__device__ __forceinline__ void decode_states(const uint32_t* tile, int lane, uint32_t (&state)[8]) {
     constexpr int words = 4 * K2;
-    uint32_t state[8];
     if constexpr (K2 <= 4) {
         constexpr int length = bk::step_end(K2, 7);
         const int hi = ((lane + 1) * length - 1) >> 5;
@@ -60,6 +59,12 @@ __device__ __forceinline__ void unpack(const uint32_t* tile, int lane, uint32_t 
                 state[i] = extract16(v, bk::step_end(K2, 4 * g + 3) - bk::step_end(K2, i));
         }
     }
+}
+
+template<int K2>
+__device__ __forceinline__ void unpack(const uint32_t* tile, int lane, uint32_t (&a)[4]) {
+    uint32_t state[8];
+    decode_states<K2>(tile, lane, state);
     a[0] = values(state[0], state[1]);
     a[1] = values(state[4], state[5]);
     a[2] = values(state[2], state[3]);
@@ -147,6 +152,183 @@ __global__ void __launch_bounds__(128, 4) dense(const uint32_t* w, const uint2* 
     const bool cached = resident.data && int(blockIdx.x) >= first;
     const auto* part = cached ? static_cast<const uint32_t*>(resident.data) : w;
     dense_block<K2, Groups, Tiles>(blockIdx.x, part, x, y, tail, ld, tokens, k, rows, padded, cached ? first : 0);
+}
+
+// INT8 block-pair layout and trellis conversion adapted from Ember Engine,
+// Copyright (c) 2026 Kryzern, MIT. See THIRD_PARTY_LICENSES.
+template<class T> struct alignas(8) Four { T a[4]; };
+
+__device__ __forceinline__ void draft_fwht(float (&v)[4], int lane) {
+#pragma unroll
+    for (int delta = 1; delta < 4; delta *= 2) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j & delta) continue;
+            const float a = v[j], b = v[j + delta];
+            v[j] = a + b;
+            v[j + delta] = a - b;
+        }
+    }
+#pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = v[j], b = __shfl_xor_sync(0xffffffffu, a, delta);
+            v[j] = (lane & delta) ? b - a : a + b;
+        }
+    }
+}
+
+__device__ __forceinline__ float draft_warp_max(float a) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, d));
+    return a;
+}
+
+// The pairs in the loader's layout are four input tiles apart. Keep both
+// words of one lane's MMA operand together, with token rows contiguous.
+template<int K, int Warps>
+__global__ void draft_rotate(const Four<__nv_bfloat16>* x, const half* sa, const half* sb,
+                             int8_t* codes, float* scales, int tokens) {
+    constexpr int groups = K / 128, iters = (groups + Warps - 1) / Warps;
+    const int row = blockIdx.x, w = threadIdx.x / 32, lane = threadIdx.x & 31;
+    const auto* s = reinterpret_cast<const Four<half>*>(blockIdx.y ? sb : sa);
+    float v[iters][4], amax = 0.f;
+#pragma unroll
+    for (int it = 0; it < iters; ++it) {
+        const int group = it * Warps + w;
+        if (group >= groups) continue;
+        const int i = group * 32 + lane;
+        const auto scale = s[i];
+        const auto value = x[row * (K / 4) + i];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[it][j] = float(value.a[j]) * __half2float(scale.a[j]);
+        draft_fwht(v[it], lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[it][j]));
+    }
+    __shared__ float maxima[Warps];
+    amax = draft_warp_max(amax);
+    if (!lane) maxima[w] = amax;
+    __syncthreads();
+    amax = draft_warp_max(lane < Warps ? maxima[lane] : 0.f);
+    // Keep only an activation scale per row. The first 1/sqrt(128)
+    // from the transform and the weight codebook scale are applied
+    // once to the integral result, before the output transform.
+    const float d = amax > 0.f ? amax / 127.f : 1.f;
+    if (!threadIdx.x)
+        scales[blockIdx.y * tokens + row] = d * (0.08838834764831845f * 4.f * 0x1.bb8p-8f);
+    const float inv = 1.f / d;
+    auto* out = reinterpret_cast<uint16_t*>(codes + blockIdx.y * tokens * K);
+#pragma unroll
+    for (int it = 0; it < iters; ++it) {
+        const int group = it * Warps + w;
+        if (group >= groups) continue;
+        const int tile = lane / 4, side = tile / 4;
+        const int pk = group * 4 + (tile & 3);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int x0 = __float2int_rn(v[it][2 * j] * inv);
+            const int x1 = __float2int_rn(v[it][2 * j + 1] * inv);
+            const int pos = (lane & 3) * 4 + 2 * j;
+            out[(pk * tokens + row) * 16 + (pos & 7) * 2 + side * 2 + (pos >> 3)] =
+                uint16_t((x0 & 255) | ((x1 & 255) << 8));
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t draft_codes4(const uint32_t* states) {
+    // 0x8100 + 64 * byte_sum gives (byte_sum / 4 - 127) in byte
+    // one, as signed INT8. Across all 65536 states this is in [-127, 124].
+    uint32_t v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        v[i] = __dp4a(states[i] * bk::cpu::kExl3Mul1, 0x40404040u, 0x8100u);
+    return __byte_perm(__byte_perm(v[0], v[1], 0x0051), __byte_perm(v[2], v[3], 0x0051), 0x5410);
+}
+
+__device__ __forceinline__ void dot32(int (&d)[4], const uint32_t (&a)[4], const uint2 b) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+}
+
+// One CTA writes two adjacent output tiles of all the proposal rows.
+// All four partial sums are integral until their final reduction.
+template<int K2, int Groups>
+__device__ __forceinline__ void draft_mm(int block, const uint4* weights, const uint2* x, const float* scales,
+                                          float* y, int k, int rows, int tokens) {
+    constexpr int words = 4 * K2, warps = 4;
+    union __align__(16) Storage {
+        uint32_t tile[warps][2][4 * words];
+        int sums[warps][2][4][32];
+    };
+    __shared__ Storage s;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, n = k / 128;
+    const uint4* src = weights + (size_t(block) * warps + warp) * n * 4 * K2;
+    const auto load = [&](int slot, int j) {
+        if (lane < 4 * K2) sq::cp_async_cg_16(reinterpret_cast<uint4*>(s.tile[warp][slot]) + lane, src + j * 4 * K2 + lane);
+    };
+    int acc[Groups][2][4] = {};
+    load(0, 0);
+    sq::cp_async_commit();
+#pragma unroll 1
+    for (int j = 0; j < n; ++j) {
+        const int slot = j & 1;
+        if (j + 1 < n) load(slot ^ 1, j + 1);
+        sq::cp_async_commit();
+        sq::cp_async_wait<1>();
+        __syncwarp();
+        uint2 input[Groups];
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            const int row = min(tokens - 1, g * 8 + (lane >> 2));
+            input[g] = __ldg(x + ((j * warps + warp) * tokens + row) * 4 + (lane & 3));
+        }
+#pragma unroll
+        for (int z = 0; z < 2; ++z) {
+            uint32_t a[4];
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                uint32_t q[8];
+                decode_states<K2>(s.tile[warp][slot] + (2 * t + z) * words, lane, q);
+                a[2 * t] = draft_codes4(q);
+                a[2 * t + 1] = draft_codes4(q + 4);
+            }
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) dot32(acc[g][z], a, input[g]);
+        }
+        __syncwarp();
+    }
+    sq::cp_async_wait<0>();
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        __syncthreads();
+#pragma unroll
+        for (int z = 0; z < 2; ++z)
+#pragma unroll
+            for (int d = 0; d < 4; ++d) s.sums[warp][z][d][lane] = acc[g][z][d];
+        __syncthreads();
+        const int row = 8 * g + 2 * (lane & 3) + (warp & 1);
+        if (row >= tokens) continue;
+#pragma unroll
+        for (int z = 0; z < 2; ++z) {
+            int v = 0;
+#pragma unroll
+            for (int j = 0; j < warps; ++j) v += s.sums[j][z][warp][lane];
+            const int out = 32 * block + 16 * z + (lane >> 2) + (warp / 2) * 8;
+            y[row * rows + out] = float(v) * scales[row];
+        }
+    }
+}
+
+template<int K2, int Groups>
+__global__ void __launch_bounds__(128, 4) draft_dense(const void* a, const void* b, const uint2* x, const float* scales,
+                                                     float* y, int k, int rows, int tokens) {
+    const int z = blockIdx.y;
+    draft_mm<K2, Groups>(blockIdx.x, static_cast<const uint4*>(z ? b : a), x + z * tokens * k / 8,
+                         scales + z * tokens, y + z * rows * tokens, k, rows, tokens);
 }
 
 template<bool Head>
@@ -371,4 +553,54 @@ void exl3_dense(int type, const void* weight, const void* input, bool bf16, floa
     else
         output_rows<false><<<post, 128, 0, st>>>(output, tail, suh + k, ld, rows, padded, multiplier, softcap);
 }
+
+void exl3_draft_product(int type, const void* weight, const void* input, float* output, int tokens,
+                        int k, int rows, void* scratch, void* stream, const void* up, void* activated) {
+    if (!exl3_type(type) || !weight || !input || !output || !scratch || tokens < 1 || tokens > 16 ||
+        k <= 0 || rows <= 0 || rows % 128 ||
+        (up != nullptr) != (activated != nullptr))
+        basalt::throw_invalid("museglimmer: invalid INT8 draft projection");
+    const int matrices = up ? 2 : 1;
+    auto* q = static_cast<int8_t*>(scratch);
+    auto* scales = reinterpret_cast<float*>(q + matrices * k * tokens);
+    auto st = static_cast<cudaStream_t>(stream);
+    const auto suh = [&](const void* w) {
+        return reinterpret_cast<const half*>(static_cast<const uint8_t*>(w) + size_t(k) * rows * (type - 160) / 16);
+    };
+    const auto pre = [&]<int K, int Warps>() {
+        draft_rotate<K, Warps><<<dim3(tokens, matrices), Warps * 32, 0, st>>>(
+            static_cast<const Four<__nv_bfloat16>*>(input), suh(weight), up ? suh(up) : nullptr, q, scales, tokens);
+    };
+    switch (k) {
+    case 256: pre.template operator()<256, 2>(); break;
+    case 4096: pre.template operator()<4096, 8>(); break;
+    case 6656: pre.template operator()<6656, 13>(); break;
+    case 19968: pre.template operator()<19968, 13>(); break;
+    default: basalt::throw_invalid("museglimmer: unsupported draft projection width");
+    }
+    const auto mm = [&]<int N>() {
+        const dim3 grid(rows / 32, matrices);
+        const auto* x = reinterpret_cast<const uint2*>(q);
+        if (tokens > 8)
+            draft_dense<N, 2><<<grid, 128, 0, st>>>(weight, up, x, scales, output, k, rows, tokens);
+        else
+            draft_dense<N, 1><<<grid, 128, 0, st>>>(weight, up, x, scales, output, k, rows, tokens);
+    };
+    switch (type - 160) {
+    case 3: mm.template operator()<3>(); break;
+    case 4: mm.template operator()<4>(); break;
+    case 5: mm.template operator()<5>(); break;
+    case 6: mm.template operator()<6>(); break;
+    case 7: mm.template operator()<7>(); break;
+    case 8: mm.template operator()<8>(); break;
+    }
+    if (up) {
+        Bundle b{static_cast<const uint32_t*>(weight), static_cast<const uint32_t*>(up), nullptr, nullptr,
+                 k, rows, 0, tokens, type - 160};
+        group_swiglu<<<dim3(rows / 128, tokens), 128, 0, st>>>(b, output, static_cast<__nv_bfloat16*>(activated));
+    } else {
+        output_rows<false><<<dim3(rows / 128, tokens), 128, 0, st>>>(output, nullptr, suh(weight) + k, rows, rows, rows, 1.f, 0.f);
+    }
+}
+
 }  // namespace basalt::models::museglimmer

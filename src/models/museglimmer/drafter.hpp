@@ -211,19 +211,32 @@ struct DraftOps {
     }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    // Only the assistant's block projections use signed INT8 operands.
+    // Prompt taps, context commits and both output heads keep their precision.
+    bool use_i8(const Mat& m, int rows) const {
+        return g.exl3 && m.exl3() && !m.resident.data && rows > 0 && rows <= 16 && m.rows % 128 == 0 &&
+               (m.K == 4096 || m.K == 6656 || m.K == 19968);
+    }
+    void proposal(const Mat& m, const void* input, float* output, int rows) {
+        if (use_i8(m, rows)) {
+            exl3_draft_product(m.type, m.exl3_weight(s), input, output, rows, (int) m.K, (int) m.rows, ws.partial, s);
+            return;
+        }
+        native_product(m, input, output, rows, ws, s);
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
             const Mat& m = k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f;
-            if (m.exl3()) return native_product(m, a, y, R, ws, s);
+            if (m.exl3()) return proposal(m, a, y, R);
             c.fmt = kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
             c.m[0] = {m.w, dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            if (m.native()) return native_product(m, a, y, R, ws, s);
+            if (m.native()) return proposal(m, a, y, R);
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
@@ -233,9 +246,9 @@ struct DraftOps {
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         if (L.q.native()) {
-            native_product(L.q, a, q, R, ws, s);
-            native_product(L.k, a, k, R, ws, s);
-            return native_product(L.v, a, v, R, ws, s);
+            proposal(L.q, a, q, R);
+            proposal(L.k, a, k, R);
+            return proposal(L.v, a, v, R);
         }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -248,6 +261,12 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (hbuf && use_i8(L.gate, R) && !L.gate.transfer && !L.up.transfer &&
+            L.gate.type == L.up.type && L.gate.K == L.up.K && L.gate.rows == L.up.rows) {
+            exl3_draft_product(L.gate.type, L.gate.w, a, ws.partial, R, (int) L.gate.K, (int) L.gate.rows,
+                               ws.partial + 2 * R * L.gate.rows, s, L.up.w, hbuf);
+            return;
+        }
         if (L.gate.native()) return native_swiglu(L.gate, L.up, a, hbuf, h, R, ws, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;

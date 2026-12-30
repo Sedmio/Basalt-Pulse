@@ -46,6 +46,11 @@ static bool trial(int rate, int k, int n) {
     std::vector<double> x(k), y(padded, 0);
     for (int i = 0; i < k; ++i) x[i] = double(input[i]) * __half2float(a[i]);
     transform(x.data(), k);
+    std::vector<double> y8(padded, 0), x8(k);
+    double max_x = 0.0;
+    for (const double f : x) max_x = std::max(max_x, std::abs(f));
+    const double factor = max_x > 0 ? max_x / 127.0 : 1.;
+    for (int i = 0; i < k; ++i) x8[i] = std::nearbyint(x[i] / factor);
     for (int it = 0; it < k / 16; ++it) for (int ot = 0; ot < padded / 16; ++ot) {
         const uint32_t* w = weights.data() + (it * padded / 16 + ot) * rate * 4;
         uint32_t state = w[rate*4-1] & 65535;
@@ -59,8 +64,11 @@ static bool trial(int rate, int k, int n) {
             const int row = it*16 + 2*((t/8)%4) + (t&1) + 4*(t&2);
             const int col = ot*16 + t/32 + 2*(t&4);
             y[col] += m*x[row];
+            y8[col] += ((s >> 2) - 127) * x8[row];
         }
     }
+    transform(y8.data(), padded);
+    for (int j = 0; j < n; ++j) y8[j] *= factor * double(4.f * 0x1.bb8p-8f) * __half2float(b[j]);
     transform(y.data(), padded);
     for (int i = 0; i < n; ++i) y[i] *= __half2float(b[i]);
     void *dw, *dx, *ds;
@@ -87,6 +95,26 @@ static bool trial(int rate, int k, int n) {
         CHECK(cudaFree(staged));
     }
     std::vector<float> z(tokens*stride);
+    if (n == padded && (k == 256 || k == 4096 || k == 6656 || k == 19968)) {
+        CHECK(cudaMemcpy(dx, bf.data(), input.size() * 2, cudaMemcpyHostToDevice));
+        std::vector<float> baseline;
+        double max_abs = 0., max_ref = 0.;
+        for (int r : {1, 7, 8, 9, 15, 16}) {
+            mg::exl3_draft_product(160 + rate, dw, dx, dy, r, k, n, ds, nullptr);
+            CHECK(cudaMemcpy(z.data(), dy, n * r * sizeof(float), cudaMemcpyDeviceToHost));
+            if (baseline.empty()) baseline.assign(z.begin(), z.begin() + n);
+            for (int i = 0; i < n * r; ++i) {
+                const int m = i / n, j = i % n;
+                const double expected = (m == 0 || m == 7) ? y8[j] : 0.;
+                if (z[i] != ((m == 0 || m == 7) ? baseline[j] : 0.f)) return false;
+                max_ref = std::max(max_ref, std::abs(expected));
+                max_abs = std::max(max_abs, std::abs(z[i] - expected));
+            }
+        }
+        std::printf("draft INT8 bits %.1f K=%d N=%d max abs %.7g / max ref %.7g = %.7g\n",
+                    rate * 0.5, k, n, max_abs, max_ref, max_abs / max_ref);
+        if (max_abs > 0.001 * max_ref + 0.00001) return false;
+    }
     std::vector<float> first;
     double worst = 0, scale = 0;
     for (bool use_bf : {false,true}) for (int r : {1,8,16,17,32,64,65}) {
@@ -135,7 +163,8 @@ __global__ void reference_swiglu(const float* g, __nv_bfloat16* out, int n) {
 }
 
 static bool group_trial(int rate) {
-    constexpr int k = 512, q = 384, kv = 128, max_t = 16, width = 2 * q + 2 * kv;
+    const int k = rate == 4 ? 6656 : 512;
+    constexpr int q = 384, kv = 128, max_t = 16, width = 2 * q + 2 * kv;
     std::mt19937 rand(142 + rate);
     void* weight[4];
     for (int j = 0; j < 4; ++j) {
@@ -178,6 +207,17 @@ static bool group_trial(int rate) {
         CHECK(cudaMemcpy(have.data(), h, have.size() * 4, cudaMemcpyDeviceToHost));
         CHECK(cudaMemcpy(want.data(), ref, want.size() * 4, cudaMemcpyDeviceToHost));
         if (have != want) return false;
+        if (k == 6656) {
+            // Different random inputs in every lane, including the second
+            // eight rows. Check both draft matrices against separate calls.
+            for (int j = 0; j < 2; ++j)
+                mg::exl3_draft_product(160 + rate, weight[j], x, one + j * t * q, t, k, q, work, nullptr);
+            reference_swiglu<<<(t * q + 255) / 256, 256>>>(one, ref, t * q);
+            mg::exl3_draft_product(160 + rate, weight[0], x, out, t, k, q, work, nullptr, weight[1], h);
+            CHECK(cudaMemcpy(have.data(), h, have.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(want.data(), ref, want.size() * 4, cudaMemcpyDeviceToHost));
+            if (have != want) return false;
+        }
     }
     for (void* w : weight) CHECK(cudaFree(w));
     CHECK(cudaFree(x)); CHECK(cudaFree(h)); CHECK(cudaFree(ref));
@@ -190,6 +230,7 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     for (int rate = 3; rate <= 8; ++rate)
         if (!group_trial(rate) || !trial(rate, rate == 4 ? 6656 : 256, rate == 8 ? 192 : 256)) return 1;
+    if (!trial(3, 19968, 256) || !trial(6, 4096, 256) || !trial(8, 6656, 256)) return 1;
     if (!trial(3, 384, 128) || !trial(8, 128, 192)) return 1;
     return 0;
 }
