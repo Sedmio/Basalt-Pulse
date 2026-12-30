@@ -433,12 +433,47 @@ model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep) {
         release_dev_from(mark);
         return {};
     }
-    static_assert(sizeof(transfer_slots_) / sizeof(transfer_slots_[0]) == Exl3Layout::slots);
-    for (auto& slot : transfer_slots_) {
-        slot = buf;
-        buf += plan.slot;
-    }
-    upload_slots_ = Exl3Layout::slots;
+    // Keep ownership of the optional slab private until the last upload
+    // and host allocation have finished. The driver may revise its budget
+    // during the copies. A compacted host tensor can still be restored
+    // from its original prefix and the exact device suffix.
+    auto* const slots = buf;
+    buf += plan.slot * Exl3Layout::slots;
+    std::vector<uint8_t> compact(pieces.size());
+    const auto resize = [&](size_t i, bool restore) -> model::Result {
+        auto& c = mapped_copies_[i];
+        const uint64_t prefix = pieces[i].prefix(plan.slot);
+        const uint64_t retained = c.bytes - prefix;
+        auto slot = std::find(host_bufs_.begin(), host_bufs_.end(), c.host);
+        if (slot == host_bufs_.end()) return {model::Status::Error, "museglimmer: missing EXL3 host projection"};
+        void *next = nullptr, *alias = nullptr;
+        if (cudaHostAlloc(&next, restore ? c.bytes : prefix, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&alias, next, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (next) cudaFreeHost(next);
+            // Keeping a full prefix allocation is harmless. Recovery needs the entire tensor.
+            if (!restore) return {};
+            return {model::Status::Error, "museglimmer: cannot restore a mapped EXL3 projection"};
+        }
+        std::memcpy(next, c.host, prefix);
+        if (restore && core::device_copy(static_cast<uint8_t*>(next) + prefix, c.mat->resident.data, retained,
+                                         cudaMemcpyDeviceToHost) != cudaSuccess) {
+            cudaFreeHost(next);
+            return {model::Status::Error, "museglimmer: cannot recover an EXL3 suffix"};
+        }
+        if (cudaFreeHost(*slot) != cudaSuccess) {
+            cudaFreeHost(next);
+            return {model::Status::Error, "museglimmer: cannot release an EXL3 host projection"};
+        }
+        *slot = next;
+        c.host = next;
+        c.mat->w = static_cast<const uint8_t*>(alias);
+        compact[i] = !restore;
+        if (restore) host_weight_bytes_ += retained;
+        else host_weight_bytes_ -= retained;
+        return {};
+    };
+
     for (size_t i = 0; i < pieces.size(); ++i) {
         auto& c = mapped_copies_[i];
         const uint64_t prefix = pieces[i].prefix(plan.slot);
@@ -449,30 +484,22 @@ model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep) {
         c.mat->resident = {buf, int(prefix / pieces[i].pair * 32)};
         buf += retained;
 
-        // Shrink the host side one matrix at a time. If pinning is tight,
-        // the original address still holds the exact same prefix.
-        auto slot = std::find(host_bufs_.begin(), host_bufs_.end(), c.host);
-        if (slot == host_bufs_.end()) return {model::Status::Error, "museglimmer: missing EXL3 host projection"};
-        void *small = nullptr, *alias = nullptr;
-        if (cudaHostAlloc(&small, prefix, cudaHostAllocMapped) != cudaSuccess) {
-            (void) cudaGetLastError();
-            continue;
-        }
-        if (cudaHostGetDevicePointer(&alias, small, 0) != cudaSuccess) {
-            (void) cudaGetLastError();
-            cudaFreeHost(small);
-            continue;
-        }
-        std::memcpy(small, c.host, prefix);
-        if (cudaFreeHost(*slot) != cudaSuccess) {
-            cudaFreeHost(small);
-            return {model::Status::Error, "museglimmer: cannot release an EXL3 host projection"};
-        }
-        *slot = small;
-        c.host = small;
-        c.mat->w = static_cast<const uint8_t*>(alias);
-        host_weight_bytes_ -= retained;
+        if (const auto result = resize(i, false); !result.ok()) return result;
     }
+    if (pool_room() < keep) {
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (compact[i]) {
+                if (const auto result = resize(i, true); !result.ok()) return result;
+            }
+            mapped_copies_[i].mat->resident = {};
+        }
+        release_dev_from(mark);
+        basalt::log::warn("basalt museglimmer", "released optional EXL3 suffixes to preserve KV room");
+        return {};
+    }
+    static_assert(sizeof(transfer_slots_) / sizeof(transfer_slots_[0]) == Exl3Layout::slots);
+    for (int i = 0; i < Exl3Layout::slots; ++i) transfer_slots_[i] = slots + i * plan.slot;
+    upload_slots_ = Exl3Layout::slots;
     return {};
 }
 
