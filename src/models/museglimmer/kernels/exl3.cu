@@ -67,7 +67,7 @@ __device__ __forceinline__ void unpack(const uint32_t* tile, int lane, uint32_t 
 }
 
 template<int K2, int Groups, int Tiles>
-__device__ __forceinline__ void dense_block(int block, const uint32_t* w, const uint2* x, float* y, float* tail, int ld, int tokens, int k, int rows, int padded) {
+__device__ __forceinline__ void dense_block(int block, const uint32_t* w, const uint2* x, float* y, float* tail, int ld, int tokens, int k, int rows, int padded, int origin = 0) {
     constexpr int warps = 4, tile_words = 4 * K2, tiles = Tiles;
     static_assert(tiles * 2 * K2 <= 32);
     union __align__(16) Shared {
@@ -80,7 +80,7 @@ __device__ __forceinline__ void dense_block(int block, const uint32_t* w, const 
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int tok = Groups * 8 * blockIdx.y + (lane >> 2);
     const int count = k / (16 * warps);
-    const auto* base = reinterpret_cast<const uint4*>(w) + (size_t(block) * warps + warp) * count * 2 * K2;
+    const auto* base = reinterpret_cast<const uint4*>(w) + (size_t(block - origin) * warps + warp) * count * 2 * K2;
     const auto fetch = [&](int slot, int j) {
         auto* dst = reinterpret_cast<uint4*>(slab[warp][slot]);
         if (lane < tiles * 2 * K2) sq::cp_async_cg_16(dst + lane, base + j * 2 * K2 + lane);
@@ -142,8 +142,11 @@ __device__ __forceinline__ void dense_block(int block, const uint32_t* w, const 
 }
 
 template<int K2, int Groups, int Tiles = 2>
-__global__ void __launch_bounds__(128, 4) dense(const uint32_t* w, const uint2* x, float* y, float* tail, int ld, int tokens, int k, int rows, int padded) {
-    dense_block<K2, Groups, Tiles>(blockIdx.x, w, x, y, tail, ld, tokens, k, rows, padded);
+__global__ void __launch_bounds__(128, 4) dense(const uint32_t* w, const uint2* x, float* y, float* tail, int ld, int tokens, int k, int rows, int padded, Exl3Tail resident) {
+    const int first = resident.first_row / 32;
+    const bool cached = resident.data && int(blockIdx.x) >= first;
+    const auto* part = cached ? static_cast<const uint32_t*>(resident.data) : w;
+    dense_block<K2, Groups, Tiles>(blockIdx.x, part, x, y, tail, ld, tokens, k, rows, padded, cached ? first : 0);
 }
 
 template<bool Head>
@@ -322,12 +325,16 @@ void exl3_reorder_bounded(int type, void* data, int k, int rows, void* scratch, 
 }
 
 void exl3_dense(int type, const void* weight, const void* input, bool bf16, float* output, int ld, int tokens,
-                int k, int rows, void* scratch, void* stream, float multiplier, float softcap) {
+                int k, int rows, void* scratch, void* stream, float multiplier, float softcap, Exl3Tail resident) {
     if (!exl3_type(type) || k <= 0 || k % 128 || rows <= 0 || tokens <= 0 || ld < rows)
         basalt::throw_invalid("museglimmer: invalid EXL3 product");
     const int padded = exl3_padded(rows);
     const auto* w = static_cast<const uint32_t*>(weight);
-    const auto* suh = reinterpret_cast<const half*>(w + size_t(k) * padded * (type - 160) / 64);
+    if (resident.first_row < 0 || resident.first_row > padded || resident.first_row % 32 ||
+        bool(resident.data) != (resident.first_row > 0))
+        basalt::throw_invalid("museglimmer: invalid EXL3 suffix boundary");
+    const auto* last = resident.data ? static_cast<const uint32_t*>(resident.data) : w;
+    const auto* suh = reinterpret_cast<const half*>(last + size_t(k) * (padded - resident.first_row) * (type - 160) / 64);
     auto st = static_cast<cudaStream_t>(stream);
     const dim3 pre(k / 128, tokens);
     if (bf16)
@@ -342,13 +349,13 @@ void exl3_dense(int type, const void* weight, const void* input, bool bf16, floa
     const dim3 grid(padded / 32, (tokens + width - 1) / width);
     const auto run = [&]<int N, int Tiles>() {
         if (wide)
-            dense<N, 8><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded);
+            dense<N, 8><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded, resident);
         else if (tokens > 16)
-            dense<N, 4><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded);
+            dense<N, 4><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded, resident);
         else if (tokens > 8)
-            dense<N, 2, Tiles><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded);
+            dense<N, 2, Tiles><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded, resident);
         else
-            dense<N, 1, Tiles><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded);
+            dense<N, 1, Tiles><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded, resident);
     };
     switch (type - 160) {
     case 3: launch_decode<3>(k, run); break;

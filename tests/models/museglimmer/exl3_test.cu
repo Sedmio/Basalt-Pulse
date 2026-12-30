@@ -95,6 +95,23 @@ static bool trial(int rate, int k, int n) {
         CHECK(cudaMemset(dy, 0, z.size()*4));
         mg::exl3_dense(160+rate, dw, dx, use_bf, dy, stride, r, k, n, ds, nullptr);
         CHECK(cudaMemcpy(z.data(), dy, z.size()*4, cudaMemcpyDeviceToHost));
+        // Exercise both independently allocated ranges, including an
+        // all-staged trellis with only the scale vectors resident.
+        for (int split : {32, padded}) {
+            const size_t offset = size_t(split) * k * rate / 16;
+            void *prefix, *suffix;
+            CHECK(cudaMalloc(&prefix, offset));
+            CHECK(cudaMalloc(&suffix, bytes - offset));
+            CHECK(cudaMemcpy(prefix, dw, offset, cudaMemcpyDeviceToDevice));
+            CHECK(cudaMemcpy(suffix, static_cast<const unsigned char*>(dw) + offset, bytes - offset, cudaMemcpyDeviceToDevice));
+            CHECK(cudaMemset(dy, 0, z.size()*4));
+            mg::exl3_dense(160 + rate, prefix, dx, use_bf, dy, stride, r, k, n, ds, nullptr, 1.f, 0.f, {suffix, split});
+            std::vector<float> split_result(z.size());
+            CHECK(cudaMemcpy(split_result.data(), dy, z.size()*4, cudaMemcpyDeviceToHost));
+            CHECK(cudaFree(prefix));
+            CHECK(cudaFree(suffix));
+            if (split_result != z) return false;
+        }
         if (first.empty()) first.assign(z.begin(), z.begin()+n);
         for (int j = 0; j < tokens; ++j) for (int i = 0; i < stride; ++i) {
             const bool active = j < r && (j == 0 || j == 7 || j == 16 || j == 31 || j == 63 || j == 64) && i < n;

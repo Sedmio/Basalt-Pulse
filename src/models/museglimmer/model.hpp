@@ -112,6 +112,7 @@ struct Mat {
     bool exl3() const { return exl3_type(type); }
     const void* host_source = nullptr;
     void* transfer = nullptr;
+    Exl3Tail resident{};
     const void* exl3_weight(cudaStream_t stream) const;
 };
 
@@ -359,6 +360,7 @@ private:
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
+    model::Result stage_prefixes(uint64_t keep);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;

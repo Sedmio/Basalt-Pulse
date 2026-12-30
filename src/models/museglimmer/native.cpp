@@ -14,7 +14,7 @@ namespace bk = basalt::kernels;
 // One contiguous copy per projection, shared by every token in this pass.
 const void* Mat::exl3_weight(cudaStream_t st) const {
     if (!transfer) return w;
-    const auto bytes = exl3_bytes(type, (int) K, (int) rows);
+    const auto bytes = resident.data ? resident.prefix_bytes(type, (int) K) : exl3_bytes(type, (int) K, (int) rows);
     if (cudaMemcpyAsync(transfer, host_source, bytes, cudaMemcpyHostToDevice, st) != cudaSuccess)
         throw std::runtime_error("cannot stage EXL3 projection");
     return transfer;
@@ -121,7 +121,7 @@ void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
 }  // namespace
 
 void native_product(const Mat& m, const void* act, float* y, int rows, const bk::wgemm::Workspace& ws, cudaStream_t st) {
-    if (m.exl3()) return exl3_dense(m.type, m.exl3_weight(st), act, true, y, (int) m.rows, rows, (int) m.K, (int) m.rows, ws.partial, st);
+    if (m.exl3()) return exl3_dense(m.type, m.exl3_weight(st), act, true, y, (int) m.rows, rows, (int) m.K, (int) m.rows, ws.partial, st, 1.f, 0.f, m.resident);
     product(m, pack(act, m.K, rows, ws.partial, st), y, rows, st);
 }
 

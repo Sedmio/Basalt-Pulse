@@ -4,6 +4,7 @@
 #include "models/museglimmer/ablation.hpp"
 
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/exl3_placement.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 
@@ -431,14 +432,14 @@ bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, 
 }
 
 namespace {
-uint64_t place_native(const Pack& pack, bool draft, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
+uint64_t place_native(const Pack& pack, bool draft, bool solo, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
                       std::set<std::string>* mapped) {
     if (!pack.geo.native || free <= need) return 0;
     // Keep an extra loading margin only when a useful device working set remains.
     need += std::min<uint64_t>(128 * kMiB, (free - need) / 4);
     uint64_t pinned = 0;
-    const auto take = [&](const TensorRef& t) {
-        if (weights <= free - need || t.bytes > budget - pinned) return;
+    const auto take = [&](const TensorRef& t, bool component = false) {
+        if ((!component && weights <= free - need) || t.bytes > budget - pinned) return;
         const uint64_t device = pack.geo.exl3 && in_projection_slab(t) ? projection_bytes(t) : core::cuda_malloc_bytes(t.bytes);
         if (device > weights) return;
         pinned += t.bytes;
@@ -453,6 +454,35 @@ uint64_t place_native(const Pack& pack, bool draft, uint64_t free, uint64_t need
             if (const auto* t = pack.find(name); t && t->bytes == (uint64_t) pack.geo.n_vocab * 256 * 2) take(*t);
     }
     if (pack.geo.exl3) {
+        // Spread the transfer over the layers. At attach time a fraction of
+        // each projection returns to the card, once the true free space is known.
+        if (solo && weights > free - need) {
+            const uint64_t wanted = weights - (free - need);
+            std::vector<const TensorRef*> downs;
+            uint64_t smallest = UINT64_MAX;
+            for (int l = 0; l < pack.geo.n_layers; ++l) {
+                const auto* t = pack.find("blk." + std::to_string(l) + ".ffn_down.weight");
+                if (!t || !exl3_type(t->type) || !t->bytes ||
+                    t->bytes != exl3_bytes(t->type, pack.geo.n_ff, pack.geo.n_embd)) break;
+                downs.push_back(t);
+                smallest = std::min(smallest, t->bytes);
+            }
+            if (!downs.empty() && downs.size() == size_t(pack.geo.n_layers)) {
+                const auto n = std::min<uint64_t>(downs.size(), 1 + (wanted - 1) / smallest);
+                if (n >= 6) {
+                    const auto layer = [&](size_t i) { return downs[(i + 1) * downs.size() / n - 1]; };
+                    uint64_t total = 0, device = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        total += layer(i)->bytes;
+                        device += projection_bytes(*layer(i));
+                    }
+                    if (device >= wanted && total <= budget - pinned && device <= weights) {
+                        for (size_t i = 0; i < n; ++i) take(*layer(i), true);
+                        return pinned;
+                    }
+                }
+            }
+        }
         // A two-buffer pipeline can hide the copy for layer i+2 behind
         // layers i and i+1. Distribute copies over the network instead of
         // putting a cluster of the smallest matrices at the end of each pass.
@@ -575,7 +605,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             const uint64_t need = placement.workspace + placement.reserve + placement.conv +
                                   slot_room(g, req.sessions, kv_, req.draft);
             const uint64_t budget = mapped_budget(platform::available_memory(), req.resident_budget);
-            const uint64_t pinned = place_native(pack_, req.draft, free_b0, need, std::min(budget, host_pinnable.value_or(budget)),
+            const uint64_t pinned = place_native(pack_, req.draft, req.sessions <= 1, free_b0, need, std::min(budget, host_pinnable.value_or(budget)),
                                                  placement.gpu_weights, &mapped_);
             if (placement.gpu_weights > free_b0 || need > free_b0 - placement.gpu_weights)
                 return fail("GGUF weights and context exceed available VRAM and mapped RAM budget");
@@ -934,6 +964,71 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     return {};
 }
 
+// On a tight card, replace a few large transfers with small regular
+// copies. Plan against the actual free memory after the session is ready.
+model::Result MuseGlimmerModel::stage_prefixes(uint64_t keep) {
+    const uint64_t room = pool_room();
+    if (room <= keep) return {};
+    std::vector<Exl3Transfer> pieces;
+    for (const auto& c : mapped_copies_) {
+        const auto down = [&](const LayerWeights& layer) { return &layer.down == c.mat; };
+        const Mat& m = *c.mat;
+        if (!m.exl3() || m.K <= 0 || m.rows <= 0 || m.rows % 32 ||
+            !std::any_of(layers_.begin(), layers_.end(), down)) return {};
+        pieces.push_back({c.bytes, uint64_t(2) * m.K * (m.type - 160), uint64_t(m.rows / 32)});
+    }
+    const Exl3Layout plan = exl3_layout(pieces, room - keep);
+    if (!plan.slot) return {};
+    const size_t mark = dev_.size();
+    auto* buf = static_cast<uint8_t*>(device_buf(plan.bytes));
+    if (!buf) { (void) cudaGetLastError(); return {}; }
+    if (pool_room() < keep) {
+        release_dev_from(mark);
+        return {};
+    }
+    static_assert(sizeof(transfer_slots_) / sizeof(transfer_slots_[0]) == Exl3Layout::slots);
+    for (auto& slot : transfer_slots_) {
+        slot = buf;
+        buf += plan.slot;
+    }
+    upload_slots_ = Exl3Layout::slots;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        auto& c = mapped_copies_[i];
+        const uint64_t prefix = pieces[i].prefix(plan.slot);
+        const uint64_t retained = c.bytes - prefix;
+        const auto* src = static_cast<const uint8_t*>(c.host) + prefix;
+        if (core::device_copy(buf, src, retained, cudaMemcpyHostToDevice) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: cannot cache an EXL3 suffix"};
+        c.mat->resident = {buf, int(prefix / pieces[i].pair * 32)};
+        buf += retained;
+
+        // Shrink the host side one matrix at a time. If pinning is tight,
+        // the original address still holds the exact same prefix.
+        auto slot = std::find(host_bufs_.begin(), host_bufs_.end(), c.host);
+        if (slot == host_bufs_.end()) return {model::Status::Error, "museglimmer: missing EXL3 host projection"};
+        void *small = nullptr, *alias = nullptr;
+        if (cudaHostAlloc(&small, prefix, cudaHostAllocMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (cudaHostGetDevicePointer(&alias, small, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cudaFreeHost(small);
+            continue;
+        }
+        std::memcpy(small, c.host, prefix);
+        if (cudaFreeHost(*slot) != cudaSuccess) {
+            cudaFreeHost(small);
+            return {model::Status::Error, "museglimmer: cannot release an EXL3 host projection"};
+        }
+        *slot = small;
+        c.host = small;
+        c.mat->w = static_cast<const uint8_t*>(alias);
+        host_weight_bytes_ -= retained;
+    }
+    return {};
+}
+
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const int cards = cut_.cards();
     if (!reorder_.empty()) {
@@ -1002,7 +1097,12 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t uncounted = has_drafter() && !geo().exl3 ? 256 * kMiB : 0;
         const uint64_t keep = one_conv(0) + floor_extras_[0] + uncounted;
         void* transfer = nullptr;
-        if (geo().exl3) {
+        if (geo().exl3 && mapped_copies_.size() >= 6) {
+            if (const auto r = stage_prefixes(keep); !r.ok()) return r;
+            transfer = transfer_slots_[0];
+        }
+        const bool partial = transfer != nullptr;
+        if (geo().exl3 && !partial) {
             // Promote the most closely spaced copies first, keeping the
             // remaining staged projections well separated even when the
             // available cache varies. Also prefer a resident first layer.
@@ -1049,6 +1149,13 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         };
         std::vector<ExtraCached> extra_cached;
         for (const auto& c : mapped_copies_) {
+            if (c.mat->resident.data) {
+                const uint64_t prefix = c.mat->resident.prefix_bytes(c.mat->type, c.mat->K);
+                cached += c.bytes - prefix;
+                remaining += prefix;
+                ++count;
+                continue;
+            }
             if (room >= keep && core::cuda_malloc_bytes(c.bytes) <= room - keep) {
                 auto* dst = static_cast<uint8_t*>(device_buf(c.bytes));
                 if (dst) {
@@ -1115,7 +1222,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             }
             mapped_copies_.clear();
             weight_bytes_ += cached;
-            host_weight_bytes_ -= cached;
+            if (!partial) host_weight_bytes_ -= cached;
         }
         if (evicted)
             basalt::log::info("basalt museglimmer", "GGUF: released %zu cached %s back to mapped RAM to preserve KV room",
@@ -1286,7 +1393,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (g.native) {
         const uint64_t need = pl.workspace + pl.reserve + pl.conv + slot_room(g, req.sessions, kv, drafter);
         const uint64_t budget = mapped_budget(ask.host_available, req.resident_budget);
-        p.host.pinned = place_native(pack, drafter, c.free, need, std::min(budget, host_pinnable.value_or(budget)), c.weights, nullptr);
+        p.host.pinned = place_native(pack, drafter, req.sessions <= 1, c.free, need, std::min(budget, host_pinnable.value_or(budget)), c.weights, nullptr);
     }
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout

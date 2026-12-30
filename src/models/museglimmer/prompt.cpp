@@ -413,7 +413,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    if (w.exl3()) return exl3_dense(w.type, w.exl3_weight(st), act, true, y, (int) ld, rows, (int) w.K, (int) w.rows, q8_, st);
+    if (w.exl3()) return exl3_dense(w.type, w.exl3_weight(st), act, true, y, (int) ld, rows, (int) w.K, (int) w.rows, q8_, st, 1.f, 0.f, w.resident);
     const uint16_t* wb = wb_;
     if (w.type == 30) wb = reinterpret_cast<const uint16_t*>(w.w);
     else if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
@@ -618,7 +618,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
-        if (mat.exl3()) return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K, (int) mat.rows, q8_, st);
+        if (mat.exl3()) return exl3_dense(mat.type, mat.exl3_weight(st), x, false, y, (int) ld, rows, (int) mat.K, (int) mat.rows, q8_, st, 1.f, 0.f, mat.resident);
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
         float* dst = packed && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {

@@ -24,7 +24,15 @@ void exl3_qgkv(int type, const void* q, const void* gate, const void* key, const
 void exl3_swiglu(int type, const void* gate, const void* up, const void* input, void* output, int tokens, int k,
                  int width, void* scratch, void* stream);
 
+// An output-pair boundary in a reordered trellis. A staged prefix
+// supplies the first rows and the resident suffix includes both scales.
+struct Exl3Tail {
+    const void* data = nullptr;
+    int first_row = 0;
+    uint64_t prefix_bytes(int type, int k) const { return uint64_t(first_row) * k * (type - 160) / 16; }
+};
+
 // Scratch holds tokens * k halves, then tokens * (padded - rows) floats. Input is contiguous BF16 or float, output is strided float.
 void exl3_dense(int type, const void* weight, const void* input, bool bf16, float* output, int ld, int tokens,
-                int k, int rows, void* scratch, void* stream, float multiplier = 1.f, float softcap = 0.f);
+                int k, int rows, void* scratch, void* stream, float multiplier = 1.f, float softcap = 0.f, Exl3Tail resident = {});
 }  // namespace basalt::models::museglimmer
