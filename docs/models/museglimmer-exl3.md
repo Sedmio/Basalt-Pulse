@@ -23,26 +23,28 @@ bin/basalt serve models/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-DFlash2-8GB.basalt --h
 
 ## Verified benchmarks on 8 GB RTX 4060 Laptop + 16 GB RAM
 
-All numbers below were measured on an HP OMEN 16 laptop (RTX 4060 Laptop 8 GB VRAM, AD107 `sm_89`, ~247 GB/s GDDR6, 16 GB system RAM, Windows 11 + WSL2 Ubuntu) with exact greedy verification (`--kv int8`, `--spec 16`, `--vram-reserve-mib 64`, unslewed Linux `CLOCK_MONOTONIC_RAW`) on commit `55bcc17`. Output matched the original port `48d8950` bit-for-bit across all 17,564 output tokens per pass.
+Built for single-user local coding and chat: `load_plan.cpp` enforces `1` active text session on EXL3 packs, so extra VRAM cuts PCIe staging and increases on-card context rather than adding concurrent slots.
+
+All decode numbers below were measured on an HP OMEN 16 laptop (RTX 4060 Laptop 8 GB VRAM, AD107 `sm_89`, ~247 GB/s GDDR6, 16 GB system RAM, Windows 11 + WSL2 Ubuntu) with exact greedy verification (`--kv int8`, `--spec 16`, `--vram-reserve-mib 64`, unslewed Linux `CLOCK_MONOTONIC_RAW`) on commit `55bcc17`. Output matched the original port `48d8950` bit-for-bit across `8,782` tokens per pass (`17,564` total across two passes) on the 24 greedy 4K INT8 prompts.
 
 | Workload | Original port `48d8950` | Release `55bcc17` | Notes |
 |---|---:|---:|---|
-| Held-out fresh Python (12 tasks x 2, 4K) | 46.9 tok/s | **98.9 tok/s** | 104.0 mean, 101.1 median, 12/24 >= 100, peak 149.8 (2.11x) |
+| Held-out fresh Python (12 tasks x 2, 4K) | 46.9 tok/s | **98.9 tok/s** | 104.0 mean, 101.1 median, 12/24 >= 100, peak 149.8 (1.96x net: 52.1 to 102.0 excl. cooling pauses) |
 | Dev fresh Python (4 tasks, 4K) | | **115.5 tok/s** | 4/4 >= 100 tok/s, range 106.5 to 124.7 |
 | Guided file edit / JSONL (4K) | | **191.6 / 172.0 tok/s** | 196.9 / 140.2 tok/s in the 16K paired run |
-| Plain chat, exact greedy (12 x 2, 4K) | 13.3 tok/s | **39.3 tok/s** | 40.3 median (2.96x); 44.4 tok/s on 4 dev chats |
+| Plain chat, exact greedy (12 x 2, 4K) | 13.3 tok/s | **39.3 tok/s** | 40.3 median (2.17x net: 19.0 to 41.1 excl. cooling pauses); 44.4 tok/s on 4 dev chats |
 | HumanEval+ (164 tasks, 16K) | | **151/164 strict** | 159/164 base at 74.8 tok/s (`--kv int8`); 160/164 base at 81.0 (`--kv nvfp4`) |
-| 16K prefill (16,128 tokens, opt-in `--prompt-int8`) | 65.3 s | **30.0 s** | 2.17x faster, same needle key |
-| 256K Needle-in-a-Haystack (`--kv nvfp4-int8 --kv-resident host`) | | **Exact** | 261,888 input tokens |
+| 16K prefill (16,128 tokens, `c1c545c`, `--prompt-int8` off vs on) | | **51.4 s -> 26.2 s** | ~314 to ~616 tok/s net (1.96x excl. cooling pauses; 65.3 s vs 30.0 s incl. pauses); same needle key (765/768 top-1, KL 0.00017) |
+| 256K Needle-in-a-Haystack (`ec2fcd1`, `--kv nvfp4-int8 --kv-resident host`) | | **Exact** | 261,888 input tokens (retrieval only; timing retracted due to old WSL clock and pauses) |
 
 ### Memory, PCIe staging, and disk overflow profile
 
 | Metric | Measured |
 |---|---|
 | PCIe weight staging (4K INT8) | **429.6 MiB** (25 down-projection prefixes across 2 async DMA slots; 3.11 ms exposed wait coding, 5.14 ms chat) |
-| PCIe weight staging (16K INT8) | **543 to 555 MiB** |
-| Peak engine process RSS (16K INT8) | **1,359 MiB (~1.33 GiB)**, leaving **3,611 MiB (~3.53 GiB)** free Windows RAM on 16 GB |
-| SSD / disk expert streaming | **0 GB** (0.70 GiB total Linux process read bytes across 191 timed requests, mmap'd embedding lookups only) |
+| PCIe weight staging (16K INT8) | **543 to 555 MiB** (other 16K runs staged 515 to 562 MiB) |
+| Peak engine process RSS | **1,359 MiB (~1.33 GiB)** in the 16K paired run under a 4.5/5 GiB WSL process limit (3,611 MiB / ~3.53 GiB min free Windows RAM); standalone 4K runs peaked around ~1,460 MiB RSS |
+| SSD / disk expert streaming | **0 GB** weight streaming during requests (0.70 GiB total Linux process read bytes across 191 timed requests, mmap'd embedding lookups only) |
 
 ## Convert
 
