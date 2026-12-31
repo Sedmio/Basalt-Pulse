@@ -12,6 +12,10 @@ Fork issues and pull requests: [KurrynDev13/Basalt-Ada](https://github.com/Kurry
   <a href="https://paypal.me/RhymnoOrioque"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
 </p>
 
+## Muse Glimmer 1.5 EXL3 on 8 GB VRAM
+
+This branch adds a dense EXL3 runner and signed INT8 Tensor Core five-layer DFlash-2 assistant for **Muse Glimmer 1.5 30B** on a single 8 GB RTX 40-series GPU and 16 GB laptop RAM, with zero SSD expert streaming and ~1.33 GiB peak engine RAM. See [Muse Glimmer 1.5 EXL3 on Ada](docs/models/museglimmer-exl3.md) and the ready-to-run pack at [yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt).
+
 ## What Basalt-Ada Adds Over Upstream
 
 - **Native `sm_89` CUDA kernels:** `hc_fused` `cp.async` fast paths, NVFP4/MXFP8/MMQ prefill, wide `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K` decode, `Q6_K` AVX2 CPU offload, and `Q4_1`/`Q4_0` PLE table decode.

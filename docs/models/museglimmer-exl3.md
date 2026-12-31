@@ -12,6 +12,38 @@ ctest --test-dir build -R '^(museglimmer_proposals|sampler_parity|sampler_drawn_
 build/spec_tests
 ~~~
 
+## Quick start with the pre-converted pack
+
+Download the verified single-file `.basalt` pack from [yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt) (built from [yash456k/Muse-Glimmer-1.5-30B-exl3-SC-QAD-1.93bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-exl3-SC-QAD-1.93bpw) and [yash456k/Muse-Glimmer-1.5-30B-assistant-exl3-Win8GB-439MiB](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-assistant-exl3-Win8GB-439MiB)):
+
+~~~sh
+hf download yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt Muse-Glimmer-1.5-30B-EXL3-1.93bpw-DFlash2-8GB.basalt --local-dir models
+bin/basalt serve models/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-DFlash2-8GB.basalt --host 127.0.0.1 --port 8874 --kv int8 --max-context 4096 --max-running 1 --spec 16 --prompt-cache 1 --vram-reserve-mib 64
+~~~
+
+## Verified benchmarks on 8 GB RTX 4060 Laptop + 16 GB RAM
+
+All numbers below were measured on an HP OMEN 16 laptop (RTX 4060 Laptop 8 GB VRAM, AD107 `sm_89`, ~247 GB/s GDDR6, 16 GB system RAM, Windows 11 + WSL2 Ubuntu) with exact greedy verification (`--kv int8`, `--spec 16`, `--vram-reserve-mib 64`, unslewed Linux `CLOCK_MONOTONIC_RAW`) on commit `55bcc17`. Output matched the original port `48d8950` bit-for-bit across all 17,564 output tokens per pass.
+
+| Workload | Original port `48d8950` | Release `55bcc17` | Notes |
+|---|---:|---:|---|
+| Held-out fresh Python (12 tasks x 2, 4K) | 46.9 tok/s | **98.9 tok/s** | 104.0 mean, 101.1 median, 12/24 >= 100, peak 149.8 (2.11x) |
+| Dev fresh Python (4 tasks, 4K) | | **115.5 tok/s** | 4/4 >= 100 tok/s, range 106.5 to 124.7 |
+| Guided file edit / JSONL (4K) | | **191.6 / 172.0 tok/s** | 196.9 / 140.2 tok/s in the 16K paired run |
+| Plain chat, exact greedy (12 x 2, 4K) | 13.3 tok/s | **39.3 tok/s** | 40.3 median (2.96x); 44.4 tok/s on 4 dev chats |
+| HumanEval+ (164 tasks, 16K) | | **151/164 strict** | 159/164 base at 74.8 tok/s (`--kv int8`); 160/164 base at 81.0 (`--kv nvfp4`) |
+| 16K prefill (16,128 tokens, opt-in `--prompt-int8`) | 65.3 s | **30.0 s** | 2.17x faster, same needle key |
+| 256K Needle-in-a-Haystack (`--kv nvfp4-int8 --kv-resident host`) | | **Exact** | 261,888 input tokens |
+
+### Memory, PCIe staging, and disk overflow profile
+
+| Metric | Measured |
+|---|---|
+| PCIe weight staging (4K INT8) | **429.6 MiB** (25 down-projection prefixes across 2 async DMA slots; 3.11 ms exposed wait coding, 5.14 ms chat) |
+| PCIe weight staging (16K INT8) | **543 to 555 MiB** |
+| Peak engine process RSS (16K INT8) | **1,359 MiB (~1.33 GiB)**, leaving **3,611 MiB (~3.53 GiB)** free Windows RAM on 16 GB |
+| SSD / disk expert streaming | **0 GB** (0.70 GiB total Linux process read bytes across 191 timed requests, mmap'd embedding lookups only) |
+
 ## Convert
 
 The input directories hold the original EXL3 safetensors, model configuration and quantization metadata. The target directory also needs the tokenizer and template. Use the matching five-layer EXL3 assistant. The pack includes the token table on disk, so the file size exceeds the required VRAM.
