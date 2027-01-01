@@ -238,6 +238,14 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
         const float v = bk::stq_detail::fwht128(o * sv, fwht_sm, d);
         bk::stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
                                 sh.n_head * hd, head, (unsigned) d);
+    } else if (a.exl3_suh) {
+        // Match BF16 rounding of the unfused path bit-for-bit before Hadamard + frag packing.
+        const float ob = __bfloat162float(__float2bfloat16_rn(o));
+        const int col = head * hd + d;
+        const float sv = __half2float(__ushort_as_half(a.exl3_suh[col]));
+        const float v = bk::stq_detail::fwht128(ob * sv, fwht_sm, d);
+        const int packed = (col / 16 * a.stq_T + (a.stq_r0 + r)) * 16 + bk::stq_detail::frag_pos(d & 15);
+        a.exl3_out[packed] = __half_as_ushort(__float2half_rn(v));
     } else {
         static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
     }

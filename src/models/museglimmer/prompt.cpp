@@ -657,10 +657,19 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
         if (g.native) {
-            mul(w.q, tmp_, qg_, QG);
-            mul(w.attn_gate, tmp_, qg_ + qd, QG);
-            mul(w.k, tmp_, qg_ + 2 * qd, QG);
-            mul(w.v, tmp_, qg_ + 2 * qd + kd, QG);
+            if (g.exl3 && m.flags().prompt_int8 && kv_only && rows == prompt_chunk(g) &&
+                rows >= 128 && (rows % 128 == 0) && E == 6656 &&
+                w.q.exl3() && w.attn_gate.exl3() && w.k.exl3() && w.v.exl3() &&
+                !w.q.transfer && !w.attn_gate.transfer && !w.k.transfer && !w.v.transfer) {
+                exl3_prompt_qgkv_i8({w.q.type, w.q.w}, {w.attn_gate.type, w.attn_gate.w},
+                                    {w.k.type, w.k.w}, {w.v.type, w.v.w},
+                                    tmp_, qg_, (int) QG, rows, (int) E, (int) qd, (int) kd, q8_, gate_, st);
+            } else {
+                mul(w.q, tmp_, qg_, QG);
+                mul(w.attn_gate, tmp_, qg_ + qd, QG);
+                mul(w.k, tmp_, qg_ + 2 * qd, QG);
+                mul(w.v, tmp_, qg_ + 2 * qd + kd, QG);
+            }
         } else if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
@@ -743,13 +752,29 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         else
             attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
+        bool prompt_o_post_done = false;
+        const bool fuse_prompt_post_attn = g.native && !has(l, {At::O});
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
             p.dst = out, p.ld_dst = E;
             mx::run(p, st);
         } else if (g.native) {
-            mul(w.o, att_, out, E);
+            if (g.exl3 && m.flags().prompt_int8 && kv_only && rows == prompt_chunk(g) &&
+                rows >= 128 && (rows % 128 == 0) && w.o.exl3() && !w.o.transfer) {
+                Exl3Post op;
+                const Exl3Post* opp = nullptr;
+                if (fuse_prompt_post_attn) {
+                    op.x = x_, op.n_post = w.post_attn, op.eps_post = g.post_eps;
+                    op.next_w = w.ffn_norm, op.eps = g.rms_eps, op.xn = tmp_;
+                    op.ablate_dir = w.ablate_attn, op.ablate_scale = w.ablate_attn_s;
+                    opp = &op;
+                }
+                prompt_o_post_done = exl3_prompt_dense_i8({w.o.type, w.o.w}, att_, out, (int) E, rows, (int) qd, (int) E,
+                                                          q8_, gate_, st, w.o.resident, opp);
+            } else {
+                mul(w.o, att_, out, E);
+            }
         } else if (w8_) {
             i8::quantize(att_, i8::In::F32, rows, qd, qd, x8_, st);
             w8a8(w.o, x8_, out, E, rows, i8::Epilogue::Store, st);
@@ -759,17 +784,43 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
         }
-        if (w.ablate_attn) ablate_sublayer(out, w.ablate_attn, w.ablate_attn_s, rows, E, st);
-        if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
+        if (!fuse_prompt_post_attn) {
+            if (w.ablate_attn) ablate_sublayer(out, w.ablate_attn, w.ablate_attn_s, rows, E, st);
+            if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
+        }
         const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
         const bool nvfp4_mlp = !g.native && !w8_ && !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
-        if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+        if (fuse_prompt_post_attn && !prompt_o_post_done) {
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = out, fe.n_post = w.post_attn, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            fe.next_w = w.ffn_norm, fe.xn = tmp_;
+            fe.ablate_dir = w.ablate_attn, fe.ablate_scale = w.ablate_attn_s;
+            ffn_end(fe, rows, E, st);
+        } else if (!fuse_prompt_post_attn && !nvfp4_mlp) {
+            add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+        }
+        const bool next_stq = (l + 1 < g.n_layers) && normed_input(l + 1);
+        const bool moved = has(l, {At::Stream});
+        bool prompt_mlp_post_done = false;
         if (g.native) {
-            bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
-            mul(w.gate, tmp_, gate_, F);
-            mul(w.up, tmp_, up_, F);
-            bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, rows, F, F, st);
-            mul(uploads.down(w), hidden_, mlp_, E);
+            if (!fuse_prompt_post_attn) bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
+            const Mat& dn = uploads.down(w);
+            if (g.exl3 && m.flags().prompt_int8 && kv_only && rows == prompt_chunk(g) &&
+                rows >= 128 && (rows % 128 == 0) && E == 6656 && F == 19968 &&
+                w.gate.exl3() && w.up.exl3() && dn.exl3() && !w.gate.transfer && !w.up.transfer) {
+                Exl3Post mp;
+                mp.x = x_, mp.n_post = w.post_ffw, mp.eps_post = g.post_eps, mp.eps = g.rms_eps;
+                mp.ablate_dir = w.ablate_mlp, mp.ablate_scale = w.ablate_mlp_s;
+                if (next_stq) mp.next_w = m.layer(l + 1).attn_norm, mp.xn = tmp_;
+                exl3_prompt_mlp_i8({w.gate.type, w.gate.w}, {w.up.type, w.up.w}, {dn.type, dn.exl3_weight(st)},
+                                   tmp_, gate_, up_, mlp_, rows, (int) E, (int) F, q8_, qp_, st, dn.resident, &mp);
+                prompt_mlp_post_done = true;
+            } else {
+                mul(w.gate, tmp_, gate_, F);
+                mul(w.up, tmp_, up_, F);
+                bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, rows, F, F, st);
+                mul(dn, hidden_, mlp_, E);
+            }
             uploads.consumed(w);
         } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
@@ -801,15 +852,16 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
-        if (w.ablate_mlp) ablate_sublayer(mlp_, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
-        const bool next_stq = (l + 1 < g.n_layers) && normed_input(l + 1);
-        const bool moved = has(l, {At::Stream});
-        if (g.native || w8_ || mx8 || next_stq) {
+        if (prompt_mlp_post_done) {
+            // Post-sublayer already fused into exl3_prompt_mlp_i8.
+        } else if (g.native || w8_ || mx8 || next_stq) {
             FfnEnd fe;
             fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            fe.ablate_dir = w.ablate_mlp, fe.ablate_scale = w.ablate_mlp_s;
             if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
             ffn_end(fe, rows, E, st);
         } else {   // with the next layer's FP4 input in the same launch
+            if (w.ablate_mlp) ablate_sublayer(mlp_, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
             const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
             fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);
         }

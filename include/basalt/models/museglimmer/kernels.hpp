@@ -162,6 +162,8 @@ struct Attn {
     const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
     uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
+    const uint16_t* exl3_suh = nullptr;  ///< optional fused EXL3 attn_o input Hadamard+scale -> frag-packed FP16
+    uint16_t* exl3_out = nullptr;        ///< packed FP16 output [qd/16][stq_T][16] for exl3_dense_prepped
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
@@ -257,9 +259,9 @@ void ablate_sublayer(float* y, const float* dir, float scale, int rows, int widt
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed
-/// by wgemm::norm_pack, in one kernel.
+/// by wgemm::norm_pack, in one kernel. Optional directional ablation on `y` runs in-register first.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream);
+                   int width, void* stream, const float* ablate_dir = nullptr, float ablate_scale = 0.0f);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
 /// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
 struct FfnEnd {
@@ -270,6 +272,8 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    const float* ablate_dir = nullptr;
+    float ablate_scale = 0.0f;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)

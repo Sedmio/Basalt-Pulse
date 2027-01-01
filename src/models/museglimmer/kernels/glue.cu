@@ -194,7 +194,8 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
 __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                                       const float* __restrict__ w, float eps,
                                                                       const float* __restrict__ w_next, float eps_next,
-                                                                      uint16_t* __restrict__ act, int width) {
+                                                                      uint16_t* __restrict__ act, int width,
+                                                                      const float* __restrict__ ablate_dir, float ablate_scale) {
     __shared__ float part[kPackThreads / 32];
     __shared__ float total;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -220,6 +221,31 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
     for (int j = 0; j < kPackHeld; ++j) {
         yv[j] = j < n ? yr[tid + j * kPackThreads] : 0.f;
         xv[j] = j < n ? xr[tid + j * kPackThreads] : 0.f;
+    }
+    if (ablate_dir && ablate_scale != 0.f) {
+        // Exact ablate_sublayer_kernel reduction order on the first kThreads threads; reload dir from L1 to avoid register spill.
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j)
+            if (j < n1) dot = __fmaf_rn(y1[j], __ldg(ablate_dir + tid + j * kThreads), dot);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if (lane == 0 && warp < kThreads / 32) part[warp] = dot;
+        __syncthreads();
+        if (tid == 0) {
+            float s = 0.f;
+            for (int i = 0; i < kThreads / 32; ++i) s += part[i];
+            total = -ablate_scale * s;
+        }
+        __syncthreads();
+        const float coeff = total;
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j)
+            if (j < n1) y1[j] = __fmaf_rn(coeff, __ldg(ablate_dir + tid + j * kThreads), y1[j]);
+#pragma unroll
+        for (int j = 0; j < kPackHeld; ++j)
+            if (j < n) yv[j] = __fmaf_rn(coeff, __ldg(ablate_dir + tid + j * kPackThreads), yv[j]);
+        __syncthreads();   // part is reused for ss
     }
     float ss = 0.f;
 #pragma unroll
@@ -277,6 +303,16 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     for (int j = 0; j < kEndHeld; ++j) {
         mv[j] = j < n ? mlp[tid + j * kEndThreads] : 0.f;
         xv[j] = j < n ? x[tid + j * kEndThreads] : 0.f;
+    }
+    if (f.ablate_dir && f.ablate_scale != 0.f) {
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < kEndHeld; ++j)
+            if (j < n) dot = __fmaf_rn(mv[j], __ldg(f.ablate_dir + tid + j * kEndThreads), dot);
+        const float coeff = -f.ablate_scale * block_sum<kEndThreads>(dot);
+#pragma unroll
+        for (int j = 0; j < kEndHeld; ++j)
+            if (j < n) mv[j] = __fmaf_rn(coeff, __ldg(f.ablate_dir + tid + j * kEndThreads), mv[j]);
     }
     float ss = 0.f;
 #pragma unroll
@@ -366,11 +402,11 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 }
 
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream) {
+                   int width, void* stream, const float* ablate_dir, float ablate_scale) {
     if (rows <= 0) return;
     if (width > kPackHeld * kPackThreads) basalt::throw_invalid("museglimmer add_norm_pack: a row wider than 8192");
     bk::launch_pdl(add_norm_pack_kernel, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
-                   eps_next, static_cast<uint16_t*>(act), width);
+                   eps_next, static_cast<uint16_t*>(act), width, ablate_dir, ablate_scale);
     check("add_norm_pack");
 }
 

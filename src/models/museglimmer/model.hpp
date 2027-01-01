@@ -35,7 +35,7 @@ constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
-inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
+inline int prompt_chunk(const Geometry& g) { return g.exl3 ? 512 : g.native ? 256 : kChunk; }
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval) {

@@ -247,6 +247,11 @@ struct DraftOps {
         const DraftLayer& L = w.layers[(size_t) l];
         if (L.q.native()) {
             proposal(L.q, a, q, R);
+            if (use_i8(L.k, R) && use_i8(L.v, R) && !L.k.transfer && !L.v.transfer &&
+                L.k.type == L.v.type && L.k.K == L.v.K && L.k.rows == L.v.rows) {
+                exl3_draft_pair(L.k.type, L.k.w, L.v.w, a, k, v, R, (int) L.k.K, (int) L.k.rows, ws.partial, s);
+                return;
+            }
             proposal(L.k, a, k, R);
             return proposal(L.v, a, v, R);
         }

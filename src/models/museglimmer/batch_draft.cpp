@@ -29,7 +29,11 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const Shared& sh = *sh_;
     const Mat& hm = m_.head();
-    product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
+    if (g_.exl3 && hm.exl3() && !hm.transfer && !hm.resident.data && rows >= 1 && rows <= 16 && hm.K == 6656) {
+        exl3_draft_head(hm.type, hm.w, packed, sh.hraw, (int) hm.rows, rows, (int) hm.K, (int) hm.rows, sh.ws.partial, s);
+    } else {
+        product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
+    }
     // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
     // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
     // the selector's walk weighs the logprobs' spread: more drafts from the plain rows are kept); the logprobs

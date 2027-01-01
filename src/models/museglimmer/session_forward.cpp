@@ -178,7 +178,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
-        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
+        if (a.stq_suh || a.exl3_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -464,12 +464,19 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        // The fused STQ epilogue leaves only the product's transformed input, not the rows in x.act an adapter reads.
+        // The fused STQ/EXL3 epilogue leaves only the product's transformed input, not the rows in x.act an adapter reads.
         const bool o_fused = w.stq_o.blob && !(g_.hierarchical && !s.window) && !touched(l, At::O);
+        const bool o_exl3_fused = g_.exl3 && w.o.exl3() && !w.o.transfer && !w.o.resident.data &&
+                                  !paired && !(g_.hierarchical && !s.window) && !touched(l, At::O) && rows <= 16;
         if (o_fused) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;
             a.stq_inv = x.stq.act_inv;
+            a.stq_r0 = 0;
+            a.stq_T = rows;
+        } else if (o_exl3_fused) {
+            a.exl3_suh = exl3_suh_ptr(w.o.type, w.o.w, (int) w.o.K, (int) w.o.rows);
+            a.exl3_out = static_cast<uint16_t*>(x.act);
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
@@ -480,14 +487,31 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         else if (paired) capture_heads(*share, a, l, rows, st);
         else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
+        bool o_post_done = false;
         if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else if (o_exl3_fused) {
+            Exl3Post op;
+            const Exl3Post* opp = nullptr;
+            if (!adapted_) {
+                op.x = x.x, op.n_post = w.post_attn, op.eps_post = g_.post_eps;
+                op.next_w = w.ffn_norm, op.eps = g_.rms_eps, op.act = x.act;
+                op.ablate_dir = w.ablate_attn, op.ablate_scale = w.ablate_attn_s;
+                opp = &op;
+            }
+            o_post_done = exl3_dense_prepped(w.o.type, w.o.w, x.act, x.tmp, E, rows, (int) w.o.K, (int) w.o.rows, x.ws.partial, st, {}, opp);
+        }
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), g_.hierarchical && !s.window ? x.attn_scr : x.act, !(g_.hierarchical && !s.window), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
-        if (w.ablate_attn) ablate_sublayer(x.tmp, w.ablate_attn, w.ablate_attn_s, rows, E, st);
-        adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
-        // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        if (!o_post_done) {
+            const bool fuse_ablate_attn = w.ablate_attn != nullptr && !adapted_;
+            if (w.ablate_attn && !fuse_ablate_attn) ablate_sublayer(x.tmp, w.ablate_attn, w.ablate_attn_s, rows, E, st);
+            adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
+            // the post-attention norm and residual, then the MLP's input
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st,
+                          fuse_ablate_attn ? w.ablate_attn : nullptr, fuse_ablate_attn ? w.ablate_attn_s : 0.f);
+        }
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+        bool mlp_post_done = false;
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
@@ -513,8 +537,28 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else if (g_.native) {
-            native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
-            product(x, uploads.down(w), x.mlp, E, rows, x.act_h, st);
+            const Mat dn = uploads.down(w);
+            if (g_.exl3 && w.gate.exl3() && w.up.exl3() && dn.exl3() &&
+                !w.gate.transfer && !w.up.transfer && !dn.transfer &&
+                !touched(l, At::Down) && w.gate.K == w.up.K && w.gate.rows == w.up.rows &&
+                w.gate.rows % 128 == 0 && rows <= 16) {
+                const uint16_t* suh_d = exl3_suh_ptr(dn.type, dn.w, (int) dn.K, (int) dn.rows, dn.resident);
+                exl3_swiglu_pack_down({w.gate.type, w.gate.w}, {w.up.type, w.up.w}, suh_d,
+                                      x.act, x.act_h, rows, (int) w.gate.K, (int) w.gate.rows, x.ws.partial, st);
+                Exl3Post mp;
+                const Exl3Post* mpp = nullptr;
+                if (!adapted_) {
+                    mp.x = x.x, mp.n_post = w.post_ffw, mp.eps_post = g_.post_eps, mp.eps = g_.rms_eps;
+                    mp.ablate_dir = w.ablate_mlp, mp.ablate_scale = w.ablate_mlp_s;
+                    if (l + 1 < g_.n_layers) mp.next_w = m_.layer(l + 1).attn_norm, mp.act = x.act;
+                    else mp.next_w = m_.output_norm(), mp.xn = x.xn;
+                    mpp = &mp;
+                }
+                mlp_post_done = exl3_dense_prepped(dn.type, dn.w, x.act_h, x.mlp, E, rows, (int) dn.K, (int) dn.rows, x.ws.partial, st, dn.resident, mpp);
+            } else {
+                native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
+                product(x, dn, x.mlp, E, rows, x.act_h, st);
+            }
             uploads.consumed(w);
         } else {
             wg::Call c;
@@ -529,8 +573,6 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
-        if (w.ablate_mlp) ablate_sublayer(x.mlp, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
-        adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -538,7 +580,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
-        ffn_end(fe, rows, E, st);
+        if (!mlp_post_done) {
+            const bool fuse_ablate_mlp = w.ablate_mlp != nullptr && !adapted_;
+            if (w.ablate_mlp && !fuse_ablate_mlp) ablate_sublayer(x.mlp, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
+            adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
+            if (fuse_ablate_mlp) fe.ablate_dir = w.ablate_mlp, fe.ablate_scale = w.ablate_mlp_s;
+            ffn_end(fe, rows, E, st);
+        }
         if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
             const adapter::Step on{place_of(l, At::Stream), x.x, E};
             adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
