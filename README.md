@@ -23,6 +23,22 @@ The full suites above report weighted 4K decode across 12 Python and 12 chat pro
 
 **Full system speedup** (8.03x Python, 3.36x chat) includes exact greedy DFlash-2 verification. Both engines ran the same six held-out Python tasks and four chat prompts. Basalt-Ada’s rates combine two passes by total tokens and decode time, with a Python peak of **168.5 tok/s** on `path`.
 
+### All measured 8 GB RTX 4060 Laptop competitors
+
+Every row below was measured on the same HP OMEN 16 laptop (RTX 4060 Laptop 8 GB, 90 W, 16 GB system RAM).
+
+| Stack & model | Coding (tok/s) | Edits / JSONL | Chat (tok/s) | HumanEval / HE+ strict | RAM / spill / reads |
+|---|---:|---:|---:|---:|---|
+| **Basalt-Ada v1.0.0 · Ora 1.9 bpw + DFlash-2 + Fused** | **113.0** (4K) · **168.5 peak** | **203.3** (16K JSONL) | **44.8** (4K) · **61.9 peak** | **162/164 / 153/164** | **804 MiB** RAM · **0 MiB** spill · **0 GB** SSD |
+| Basalt-Ada v0.10.0 (`55bcc17`) · SC-QAD 1.93 bpw + DFlash-2 | 98.9 (4K) · 81.1 (16K) | 196.9 / 140.2 (16K) | 39.3 (4K) · 32.1 (16K) | 159/164 / 151/164 | 1.33 to 1.46 GiB RAM · 429 to 543 MiB PCIe spill |
+| Qwen4-35B-A3B MoE · STQ 2.0 + MTP (16K paired) | 21.4 (16K, 6/12 pass) | 32.3 / 42.2 (16K) | **54.6** (16K casual) | 162/164 / 150/164 @ 44.7 | 4.46 GiB RAM · 120.6 GiB reads (2.5 bpw OOM) |
+| Original Basalt-Ada EXL3 port (`48d8950`) · 1.93 bpw | 46.9 (4K) | — | 13.3 (4K) | — | ~430+ MiB PCIe spill |
+| ExLlamaV3 + Python DFlash-2 Turbo (`exl3_8gb_turbo`) | 29 to 38 (short) | 60 to 65 (short) | 8 to 10 (prose) | 30.6 tok/s HE decode | 7,897 MiB peak VRAM · 94 °C |
+| Basalt-Ada v1.0.0 · `--spec 0` (no drafter, Ora 1.9) | 19.7 (4K dev) | — | 19.9 (4K) | bit-exact to `--spec 16` | **0 MiB** spill · 5.5 s load |
+| Stock ExLlamaV3 1.7.6 (TabbyAPI, Ora 1.9) | 14.7 (4K & 16K) | — | 13.9 (4K) · 14.3 (16K) | same Ora weights | 272 MiB VRAM free · 47.6 s warm load |
+
+*Quality note on alternative 2-bit Muse 30B quants (Ora Computing's 10-benchmark suite): Loyal Puli 1.5 (2.0 bpw, 6.95 GB) retains **65.2%** of BF16 accuracy (47.9 LiveCodeBench, 60.0 AIME26), compared to Ora 1.9 bpw's **97.3%** retention (87.6 LiveCodeBench, 97.1 AIME26).*
+
 [Reproduce the benchmarks](bench/muse_8gb/) · [Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [v1.0.0 Release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)
 
 Built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) ([basaltllm.com](https://basaltllm.com)). Also supports **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, and **Mistral 5 Nano** locally on Linux and Windows x64 with OpenAI and Anthropic APIs.
@@ -49,7 +65,7 @@ Built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and
 
 ## Quick start
 
-**Prebuilt Linux/WSL2 x64 (`sm_89`).** Use the [v1.0.0 release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0) with [uv](https://docs.astral.sh/uv/getting-started/installation/) and CUDA 13 cuBLAS. If the archive is missing from the release assets, build from source below.
+**Prebuilt Linux/WSL2 x64 (`sm_89`).** Download the verified release archive from [v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0) (requires glibc 2.39+ / Ubuntu 24.04+, [uv](https://docs.astral.sh/uv/getting-started/installation/), R580+ driver, and CUDA 13 cuBLAS).
 
 ```sh
 curl -fLO https://github.com/Yash456k/Basalt-Ada/releases/download/v1.0.0/basalt-ada-v1.0.0-linux-x64-sm89.tar.gz

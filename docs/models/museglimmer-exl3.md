@@ -118,6 +118,22 @@ PCIe weight spill was **0 MiB at 4K, 5K and 16K** with `--kv int8`. At 16K the e
 | Basalt-Ada v1.0.0 · `--spec 0`, no drafter | 19.69 (1.34x) | 19.92 (1.43x) | 5.5 s | 0 MiB |
 | Basalt-Ada v1.0.0 · `--spec 16`, 439 MiB DFlash-2 + fused mixed-bitrate CUDA | **117.81 (8.03x)** | **46.77 (3.36x)** | 6.3 s | 0 MiB |
 
+### Full 8 GB competitor landscape (same HP OMEN 16 RTX 4060 Laptop, 16 GB RAM)
+
+All rows below are direct measurements on the same 8 GB RTX 4060 Laptop (90 W). Context and prompt sets differ across historical runs as noted in each row.
+
+| Stack & model | Coding (tok/s) | Edits / JSONL | Chat (tok/s) | HumanEval / HE+ strict | RAM / spill / reads |
+|---|---:|---:|---:|---:|---|
+| **Basalt-Ada v1.0.0 · Ora 1.9 bpw + 439 MiB DFlash-2 + Fused** | **113.0** (4K 12x2) · **117.8** (shootout) · **168.5 peak** | **203.3** (16K JSONL) | **44.8** (4K 12x2) · **61.9 peak** | **162/164 (98.8%) / 153/164 (93.3%)** @ 75.7 | **804 MiB** RAM · **0 MiB** spill (4K & 16K) · **0 GB** SSD |
+| Basalt-Ada v0.10.0 (`55bcc17`) · SC-QAD 1.93 bpw + DFlash-2 | 98.9 (4K) · 81.1 (16K paired) | 196.9 / 140.2 (16K) | 39.3 (4K) · 32.1 (16K) | 159/164 (97.0%) / 151/164 (92.1%) @ 74.8 | 1.33 to 1.46 GiB RAM · 429 to 543 MiB PCIe spill · 0.7 GiB reads |
+| Qwen4-35B-A3B MoE · STQ 2.0 + MTP (16K paired) | 21.4 (16K, 6/12 pass vs Muse 9/12) | 32.3 / 42.2 (16K) | **54.6** (16K casual) | 162/164 / 150/164 @ 44.7 (26 m 18 s) | 4.46 GiB RAM (901 MiB Win free) · 120.6 GiB reads (2.5 bpw OOM) |
+| Original Basalt-Ada EXL3 port (`48d8950`) · SC-QAD 1.93 bpw | 46.9 (4K 12x2) | — | 13.3 (4K 12x2) | — | ~430+ MiB PCIe spill |
+| ExLlamaV3 + Python DFlash-2 Turbo (`exl3_8gb_turbo`) | 29 to 38 (short bench) | 60 to 65 (short bench) | 8 to 10 (prose) | 30.6 tok/s HE decode (38 m 25 s) | 7,897 MiB peak VRAM · 94 °C |
+| Basalt-Ada v1.0.0 · `--spec 0` (no drafter, Ora 1.9 bpw) | 19.7 (4K dev) | — | 19.9 (4K `social0`–`social1`) | bit-exact to `--spec 16` | **0 MiB** spill · 5.5 s load |
+| Stock ExLlamaV3 1.7.6 (TabbyAPI backend, Ora 1.9 bpw) | 14.7 (4K & 16K) | — | 13.9 (4K) · 14.3 (16K) | same Ora weights | 272 MiB VRAM free · 47.6 s warm / 131.9 s cold load |
+
+*Quality note on alternative 2-bit Muse 30B quants (Ora Computing's 10-benchmark suite): Loyal Puli 1.5 (2.0 bpw, 6.95 GB) retains **65.2%** of BF16 accuracy (47.9 LiveCodeBench, 60.0 AIME26), compared to Ora 1.9 bpw's **97.3%** retention (87.6 LiveCodeBench, 97.1 AIME26).*
+
 **Raw single-token kernel speedup** (1.34x Python, 1.43x chat) is approximate. The `--spec 0` run used four Python `dev` tasks and `social0`–`social1`, so the prompts differ from the stock baseline.
 
 **Full system speedup** (8.03x Python, 3.36x chat) includes exact greedy DFlash-2 verification. Both engines ran the same six held-out Python tasks and four chat prompts. Basalt-Ada’s rates combine two passes by total tokens and decode time, with a Python peak of **168.5 tok/s** on `path`.
