@@ -10,10 +10,10 @@ python3 bench/muse_8gb/run_basalt.py --model models/Muse-Ora-1.9-Compact.basalt 
 
 Each pass starts a fresh engine. Read `python` and `chat` for the full suites and `shootout_python` and `shootout_chat` for the stock comparison. Check the startup log for PCIe spill and KV allocation. Use `--engine /path/to/bin/basalt` for a separate installation. The runner uses only the standard library.
 
-For the published no-drafter measurements, run the four development tasks and first two social prompts together.
+For the matched 10-prompt no-drafter comparison (`21.24 tok/s` Python / `20.01 tok/s` chat, `1.45x`/`1.44x` raw over ExLlamaV3 `1.7.6`), run:
 
 ```sh
-python3 bench/muse_8gb/run_basalt.py --model models/Muse-Ora-1.9-Compact.basalt --spec 0 --suite raw --pause 4
+python3 bench/muse_8gb/run_basalt.py --model models/Muse-Ora-1.9-Compact.basalt --spec 0 --suite shootout --pause 4
 ```
 
 ## Stock ExLlamaV3
@@ -46,3 +46,18 @@ Both runners default to `shootout`, greedy generation, 4K context, 8-bit KV and 
 | [dev.json](prompts/dev.json) | `9e03755678e9d7f61c773b923a5b97efcbe36bb281391feea7bf876508c81edf` |
 | [test.json](prompts/test.json) | `853dcaf7da6ef04c98d716923ecf2b52ddf6248e9f88efd0fe231563c01cdfea` |
 | [conversation.json](prompts/conversation.json) | `37ec96115f04f455bf2741fbf3ddfe9536a4a45c7d6e90887b3ee950b97e8546` |
+
+## Reproducing HumanEval / HumanEval+ (EvalPlus)
+
+The `162/164` base (`98.8%`) and `153/164` strict (`93.3%`) HumanEval+ scores for `v1.0.0` were generated across all 164 tasks from `HumanEvalPlus.jsonl` with:
+
+```sh
+bin/basalt serve models/Muse-Ora-1.9-Compact.basalt \
+  --host 127.0.0.1 --port 8874 \
+  --kv int8 --spec 16 --max-context 5120 --max-running 1 \
+  --prompt-cache 0 --vram-reserve-mib 64 --prompt-int8
+```
+
+- Decoding: exact greedy (`temperature=0`), `max_tokens=4096`, stop on EOS (`200001`, `200008`), low reasoning effort.
+- Grading: extracted Python solutions graded offline with [EvalPlus](https://github.com/evalplus/evalplus) (`evalplus.evaluate --dataset humaneval --samples completions.jsonl`) inside an isolated sandbox.
+- Note on ExLlamaV3 `1.7.6` baseline: stock ExLlamaV3 `1.7.6` does not ship native Muse Glimmer DFlash-2 cross-attention tree drafting (running our Python DFlash-2 prototype `exl3_8gb_turbo` on top of ExLlamaV3 `1.7.6` reached `30.6 tok/s` HumanEval decode at `7,897 MiB` peak VRAM / `94 °C`, compared to `75.7 tok/s` at `0 MiB` spill in `Basalt-Ada v1.0.0`).

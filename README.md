@@ -1,6 +1,6 @@
 # Basalt-Ada (`muse-exl3-ada`)
 
-**[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** runs **Muse Glimmer 1.5 30B Dense** locally on a single **8 GB NVIDIA Ada Lovelace (`sm_89`) GPU** using dense EXL3 weights, mixed-bitrate QGKV + SwiGLU CUDA fusion, and a 5-layer `439 MiB` DFlash-2 speculative drafter. On an RTX 4060 Laptop GPU (8 GB, 90 W, 16 GB system RAM), the recommended single-file pack fits with **0 MiB PCIe weight spill** at 4K, 5K, and 16K (`--kv int8`).
+Fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0)) focused on running **Muse Glimmer 1.5 30B Dense EXL3** on a single **8 GB NVIDIA Ada Lovelace (`sm_89`) GPU**. **[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** pairs dense EXL3 weights, mixed-bitrate QGKV + SwiGLU CUDA fusion, and a 5-layer `439 MiB` DFlash-2 speculative drafter so the recommended single-file pack runs on an RTX 4060 Laptop (8 GB, 90 W, 16 GB RAM) with **0 MiB PCIe weight spill** at 4K, 5K, and 16K (`--kv int8`).
 
 ![Basalt-Ada v1.0.0 8 GB Benchmarks](docs/img/muse-8gb-v1-benchmark-card.png)
 
@@ -16,12 +16,10 @@ The full suites above report weighted 4K decode across 12 Python and 12 chat pro
 | Engine · Ora 1.9 bpw, 4K greedy decode | Python (tok/s) | Chat (tok/s) | Load | PCIe weight spill |
 |---|---:|---:|---:|---:|
 | Stock ExLlamaV3 1.7.6 (TabbyAPI backend, no drafter) | 14.67 | 13.93 | 47.6 s warm (16K) / 131.9 s cold (4K) | — |
-| Basalt-Ada v1.0.0 · `--spec 0`, no drafter | 19.69 (1.34x) | 19.92 (1.43x) | 5.5 s | 0 MiB |
-| Basalt-Ada v1.0.0 · `--spec 16`, 439 MiB DFlash-2 + fused mixed-bitrate CUDA | **117.81 (8.03x)** | **46.77 (3.36x)** | 6.3 s | 0 MiB |
+| Basalt-Ada v1.0.0 · `--spec 0`, no drafter | **21.24 (1.45x)** | **20.01 (1.44x)** | **4.6 s** | **0 MiB** |
+| Basalt-Ada v1.0.0 · `--spec 16`, 439 MiB DFlash-2 + fused mixed-bitrate CUDA | **117.81 (8.03x)** | **46.77 (3.36x)** | **6.3 s** | **0 MiB** |
 
-**Raw single-token kernel speedup** (1.34x Python, 1.43x chat) is approximate. The `--spec 0` run used four Python `dev` tasks and `social0`–`social1`, so the prompts differ from the stock baseline.
-
-**Full system speedup** (8.03x Python, 3.36x chat) includes exact greedy DFlash-2 verification. Both engines ran the same six held-out Python tasks and four chat prompts. Basalt-Ada’s rates combine two passes by total tokens and decode time, with a Python peak of **168.5 tok/s** on `path`.
+All three rows ran the **exact same 6 held-out Python tasks** (`session`, `median`, `path`, `groups`, `rle`, `merge`; `2,257` tokens) and **4 chat prompts** (`social0` through `social3`; `770` tokens) on the same RTX 4060 Laptop and Ora weights. `--spec 0` (`1.45x` Python, `1.44x` chat) is the raw single-token kernel speedup; `--spec 16` (`8.03x` Python, `3.36x` chat, peak **168.5 tok/s** on `path`) adds exact greedy DFlash-2 speculative verification with **10/10 bit-exact token parity** against `--spec 0` (`3,027/3,027` tokens identical). Stock ExLlamaV3 1.7.6 does not ship native Muse Glimmer DFlash-2 cross-attention tree drafting; our earlier Python DFlash-2 prototype on top of ExLlamaV3 (`exl3_8gb_turbo` below) reached `30.6 tok/s` HumanEval decode at `7.9 GiB` VRAM.
 
 ### All measured 8 GB RTX 4060 Laptop competitors
 
@@ -34,16 +32,26 @@ Every row below was measured on the same HP OMEN 16 laptop (RTX 4060 Laptop 8 GB
 | Qwen4-35B-A3B MoE · STQ 2.0 + MTP (16K paired) | 21.4 (16K, 6/12 pass) | 32.3 / 42.2 (16K) | **54.6** (16K casual) | 162/164 / 150/164 @ 44.7 | 4.46 GiB RAM · 120.6 GiB reads (2.5 bpw OOM) |
 | Original Basalt-Ada EXL3 port (`48d8950`) · 1.93 bpw | 46.9 (4K) | — | 13.3 (4K) | — | ~430+ MiB PCIe spill |
 | ExLlamaV3 + Python DFlash-2 Turbo (`exl3_8gb_turbo`) | 29 to 38 (short) | 60 to 65 (short) | 8 to 10 (prose) | 30.6 tok/s HE decode | 7,897 MiB peak VRAM · 94 °C |
-| Basalt-Ada v1.0.0 · `--spec 0` (no drafter, Ora 1.9) | 19.7 (4K dev) | — | 19.9 (4K) | bit-exact to `--spec 16` | **0 MiB** spill · 5.5 s load |
+| Basalt-Ada v1.0.0 · `--spec 0` (no drafter, Ora 1.9) | 21.2 (4K shootout) | — | 20.0 (4K shootout) | bit-exact to `--spec 16` | **0 MiB** spill · 4.6 s load |
 | Stock ExLlamaV3 1.7.6 (TabbyAPI, Ora 1.9) | 14.7 (4K & 16K) | — | 13.9 (4K) · 14.3 (16K) | same Ora weights | 272 MiB VRAM free · 47.6 s warm load |
 
 *Quality note on alternative 2-bit Muse 30B quants (Ora Computing's 10-benchmark suite): Loyal Puli 1.5 (2.0 bpw, 6.95 GB) retains **65.2%** of BF16 accuracy (47.9 LiveCodeBench, 60.0 AIME26), compared to Ora 1.9 bpw's **97.3%** retention (87.6 LiveCodeBench, 97.1 AIME26).*
 
 [Reproduce the benchmarks](bench/muse_8gb/) · [Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [v1.0.0 Release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)
 
-Built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) ([basaltllm.com](https://basaltllm.com)). Also supports **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, and **Mistral 5 Nano** locally on Linux and Windows x64 with OpenAI and Anthropic APIs.
+## What This Fork Adds (Muse Glimmer 1.5 EXL3 on 8 GB)
 
-## What Basalt-Ada Adds Over Upstream
+Everything below was built on this `muse-exl3-ada` fork on top of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada):
+
+- **Dense EXL3 `sm_89` CUDA kernels (`src/models/museglimmer/kernels/exl3.cu`):** 4-warp tiled EXL3 decode (`1.5` to `4.0` bpw, `cp.async` pipelining), **mixed-bitrate QGKV (48/48 attention blocks) and Gate/Up + SwiGLU (48/48 MLP blocks) fusion** (`4 KiB` shared-memory union, `0` register spills, `100%` bit-exact parity), optional `--prompt-int8` prefill, and signed INT8 `m16n8k32` Tensor Core draft projections.
+- **8 GB VRAM memory planner & async PCIe staging (`load_plan.cpp`, `exl3_placement.hpp`):** mmap'd disk BF16 `token_embd.weight` (`0` VRAM), bounded in-place tile reordering, double-buffered async DMA prefix streaming when weights exceed VRAM (e.g. 6 GB RTX 4050 or `1.93bpw`), and 0-spill fit on 8 GB with `Ora 1.9bpw`.
+- **5-layer `439 MiB` DFlash-2 speculative verification (`drafter.hpp`, `proposal.cu`, `batch_draft.cpp`):** exact greedy adaptive `T = 8 / 16` verification + GPU parity test suite (`tests/models/museglimmer/exl3_test.cu`).
+- **Single-file EXL3 converter (`tools/convert/checkpoint_museglimmer_exl3.py`):** converts multi-shard or single-file `model.safetensors` EXL3 checkpoints + EXL3 ring `embed_tokens` (`trellis` + `signs`) + EXL3 DFlash-2 assistant into one checksummed `.basalt` pack with `--verify`.
+- **Reproducible 8 GB shootout suite (`bench/muse_8gb/`):** frozen prompt suites and standalone runners for both `Basalt-Ada` and stock `ExLlamaV3`.
+
+## Inherited from KurrynDev13/Basalt-Ada
+
+Upstream fork ([KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada), based on [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) / [basaltllm.com](https://basaltllm.com)) provides the multi-model server, OpenAI/Anthropic APIs, and Ada MoE/GGUF features:
 
 - **Native `sm_89` CUDA kernels:** `hc_fused` `cp.async` fast paths, NVFP4/MXFP8/MMQ prefill, wide `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K` decode, `Q6_K` AVX2 CPU offload, and `Q4_1`/`Q4_0` PLE table decode.
 - **Hybrid `k8v4` paged KV streaming:** `--kv k8v4 --kv-resident` to fit long context on 8 GB to 16 GB cards.
