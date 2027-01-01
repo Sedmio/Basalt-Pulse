@@ -9,9 +9,21 @@
 | **v1.0.0 · [Ora 1.9 bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-Ora-1.9bpw-Basalt) (recommended)** | 9.200 GiB | **112.96** | **44.78** | **162/164** | **153/164** |
 | v0.10.0 · [SC-QAD 1.93 bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt) | 9.661 GiB | 98.94 | 39.31 | 159/164 | 151/164 |
 
-Python and chat show weighted 4K decode rates across 12 prompts each, run twice with exact greedy decoding. On the matched prompt sets on the same RTX 4060 Laptop and Ora weights, v1.0.0 with DFlash-2 ran **8.03x** as fast as stock ExLlamaV3 1.7.6 on Python (`117.8` vs `14.7 tok/s`, peak `168.5`) and **3.36x** as fast on chat (`46.8` vs `13.9 tok/s`).
+**9.200 GiB on disk, 8 GB VRAM, 0 MiB spill.** Basalt memory-maps the pack’s 2.69 GiB BF16 `token_embd.weight` from disk (0 VRAM, ~804 MiB peak process RSS). At 4K the GPU holds 6.47 GiB of EXL3 weights (target + 5-layer 439 MiB DFlash-2 assistant) and a 0.21 GiB INT8 KV pool.
 
-[Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [v1.0.0 Release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)
+The full suites above report weighted 4K decode across 12 Python and 12 chat prompts, each run twice with exact greedy decoding. The engine comparison below uses smaller sets on the same RTX 4060 Laptop GPU at 90 W.
+
+| Engine · Ora 1.9 bpw, 4K greedy decode | Python (tok/s) | Chat (tok/s) | Load | PCIe weight spill |
+|---|---:|---:|---:|---:|
+| Stock ExLlamaV3 1.7.6 (TabbyAPI backend, no drafter) | 14.67 | 13.93 | 47.6 s warm (16K) / 131.9 s cold (4K) | — |
+| Basalt-Ada v1.0.0 · `--spec 0`, no drafter | 19.69 (1.34x) | 19.92 (1.43x) | 5.5 s | 0 MiB |
+| Basalt-Ada v1.0.0 · `--spec 16`, 439 MiB DFlash-2 + fused mixed-bitrate CUDA | **117.81 (8.03x)** | **46.77 (3.36x)** | 6.3 s | 0 MiB |
+
+**Raw single-token kernel speedup** (1.34x Python, 1.43x chat) is approximate. The `--spec 0` run used four Python `dev` tasks and `social0`–`social1`, so the prompts differ from the stock baseline.
+
+**Full system speedup** (8.03x Python, 3.36x chat) includes exact greedy DFlash-2 verification. Both engines ran the same six held-out Python tasks and four chat prompts. Basalt-Ada’s rates combine two passes by total tokens and decode time, with a Python peak of **168.5 tok/s** on `path`.
+
+[Reproduce the benchmarks](bench/muse_8gb/) · [Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [v1.0.0 Release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)
 
 Built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) ([basaltllm.com](https://basaltllm.com)). Also supports **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, and **Mistral 5 Nano** locally on Linux and Windows x64 with OpenAI and Anthropic APIs.
 
@@ -37,19 +49,20 @@ Built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and
 
 ## Quick start
 
-Either unpack a prebuilt archive (Linux and Windows x64) from a
-[release](https://github.com/KurrynDev13/Basalt-Ada/releases) and make the server's Python environment in its folder with
-[uv](https://docs.astral.sh/uv/getting-started/installation/):
+**Prebuilt Linux/WSL2 x64 (`sm_89`).** Use the [v1.0.0 release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0) with [uv](https://docs.astral.sh/uv/getting-started/installation/) and CUDA 13 cuBLAS. If the archive is missing from the release assets, build from source below.
 
 ```sh
-cd basalt-ada-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
+curl -fLO https://github.com/Yash456k/Basalt-Ada/releases/download/v1.0.0/basalt-ada-v1.0.0-linux-x64-sm89.tar.gz
+mkdir basalt-ada && tar -xzf basalt-ada-v1.0.0-linux-x64-sm89.tar.gz -C basalt-ada --strip-components=1
+cd basalt-ada && uv sync && bin/basalt doctor
 ```
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
+For Muse, [download and verify the pack](docs/models/museglimmer-exl3.md#download-and-verify-the-pack), then follow the local serving example.
+
+**Build from source.** CMake creates `.venv` and fetches uv if needed.
 
 ```sh
-git clone https://github.com/KurrynDev13/Basalt-Ada && cd Basalt-Ada
+git clone https://github.com/Yash456k/Basalt-Ada && cd Basalt-Ada
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=all
 cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-vision
 ```

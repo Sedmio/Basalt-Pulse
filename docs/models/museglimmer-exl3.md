@@ -6,11 +6,19 @@
 
 ## Quick start
 
-Use a Linux or WSL2 Ubuntu shell with the [build prerequisites](https://github.com/Yash456k/Basalt-Ada/blob/v1.0.0/docs/building.md) and Hugging Face CLI (`hf`). If you already built v1.0.0, start at the download step from the repository root.
+**Prebuilt Linux/WSL2 x64 (`sm_89`).** Use the [v1.0.0 release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0) with [uv](https://docs.astral.sh/uv/getting-started/installation/) and CUDA 13 cuBLAS. If the archive is missing from the release assets, build from source below.
 
-### Build the Muse engine
+```sh
+curl -fLO https://github.com/Yash456k/Basalt-Ada/releases/download/v1.0.0/basalt-ada-v1.0.0-linux-x64-sm89.tar.gz
+mkdir basalt-ada && tar -xzf basalt-ada-v1.0.0-linux-x64-sm89.tar.gz -C basalt-ada --strip-components=1
+cd basalt-ada && uv sync && bin/basalt doctor
+```
 
-Build from the `v1.0.0` tag of [Yash456k/Basalt-Ada](https://github.com/Yash456k/Basalt-Ada) on the [`muse-exl3-ada` branch](https://github.com/Yash456k/Basalt-Ada/tree/muse-exl3-ada).
+Continue at [Download and verify the pack](#download-and-verify-the-pack) with the Hugging Face CLI (`hf`). On WSL2, keep the pack on the Linux filesystem.
+
+### Build from source
+
+See the [build prerequisites](https://github.com/Yash456k/Basalt-Ada/blob/v1.0.0/docs/building.md) to build the Muse engine locally.
 
 ```sh
 git clone --branch v1.0.0 https://github.com/Yash456k/Basalt-Ada.git
@@ -25,6 +33,8 @@ cmake --build build
 | File | Bytes | Size | Converter verification |
 |---|---:|---:|---|
 | `Muse-Ora-1.9-Compact.basalt` | 9,878,766,679 | 9.200 GiB | 712 tensors and 7 section checksums verified with `tools/convert/convert.py --verify` |
+
+**9.200 GiB on disk, 8 GB VRAM, 0 MiB spill.** Basalt memory-maps the pack’s 2.69 GiB BF16 `token_embd.weight` from disk (0 VRAM, ~804 MiB peak process RSS). At 4K the GPU holds 6.47 GiB of EXL3 weights (target + 5-layer 439 MiB DFlash-2 assistant) and a 0.21 GiB INT8 KV pool.
 
 ```sh
 hf download yash456k/Muse-Glimmer-1.5-30B-Ora-1.9bpw-Basalt \
@@ -46,8 +56,6 @@ bin/basalt serve models/Muse-Ora-1.9-Compact.basalt \
 ```
 
 Send chat requests to `http://127.0.0.1:8874/v1/chat/completions` with `"temperature": 0` for exact greedy decoding. Use `--max-context 16384` for 16K or `--spec 0` to disable the assistant. The EXL3 loader in `load_plan.cpp` enforces one active text session (`--max-running 1`).
-
-The pack can exceed VRAM because the engine memory-maps the BF16 input embedding table and reads the rows it needs. On WSL2, keep the pack on the Linux filesystem if possible.
 
 ## Weights and license
 
@@ -102,32 +110,24 @@ PCIe weight spill was **0 MiB at 4K, 5K and 16K** with `--kv int8`. At 16K the e
 
 ### Live 8 GB engine comparison · ExLlamaV3 1.7.6 vs Basalt-Ada v1.0.0
 
-Both engines used the same GPU, Ora 1.9 bpw target weights, 4K Q8 KV and exact greedy decoding. Stock ExLlamaV3 1.7.6 is the TabbyAPI backend. The fused DFlash-2 runs and stock runs used the same prompts.
+[Reproduce the comparison with the prompt files and runners](../../bench/muse_8gb/). The tables use the same RTX 4060 Laptop GPU at 90 W, Ora target weights and 4K 8-bit KV.
 
-- **Python** · `session`, `median`, `path`, `groups`, `rle`, `merge`
-- **Chat** · `social0`, `social1`, `social2`, `social3`
+| Engine · Ora 1.9 bpw, 4K greedy decode | Python (tok/s) | Chat (tok/s) | Load | PCIe weight spill |
+|---|---:|---:|---:|---:|
+| Stock ExLlamaV3 1.7.6 (TabbyAPI backend, no drafter) | 14.67 | 13.93 | 47.6 s warm (16K) / 131.9 s cold (4K) | — |
+| Basalt-Ada v1.0.0 · `--spec 0`, no drafter | 19.69 (1.34x) | 19.92 (1.43x) | 5.5 s | 0 MiB |
+| Basalt-Ada v1.0.0 · `--spec 16`, 439 MiB DFlash-2 + fused mixed-bitrate CUDA | **117.81 (8.03x)** | **46.77 (3.36x)** | 6.3 s | 0 MiB |
 
-| Matched set | Engine | Weighted decode (tok/s) | End-to-end (tok/s) | Pass 1 decode (tok/s) | Decode vs stock |
-|---|---|---:|---:|---:|---:|
-| 6 Python | Stock ExLlamaV3 1.7.6 | 14.67 | 13.66 | — | Baseline |
-| 6 Python | Basalt-Ada · fused DFlash-2 `--spec 16` | **117.81** | 101.78 | 125.41 | **8.03x** |
-| 4 chat | Stock ExLlamaV3 1.7.6 | 13.93 | 13.63 | — | Baseline |
-| 4 chat | Basalt-Ada · fused DFlash-2 `--spec 16` | **46.77** | 42.58 | 47.78 | **3.36x** |
+**Raw single-token kernel speedup** (1.34x Python, 1.43x chat) is approximate. The `--spec 0` run used four Python `dev` tasks and `social0`–`social1`, so the prompts differ from the stock baseline.
 
-Basalt-Ada’s weighted rates combine 2 passes. Python peaked at **168.5 tok/s** on `path` (11.4x peak speedup). At 16K Q8 KV, ExLlamaV3 1.7.6 measured **14.72 tok/s** on `session` and **14.29 tok/s** on `social0`.
+**Full system speedup** (8.03x Python, 3.36x chat) includes exact greedy DFlash-2 verification. Both engines ran the same six held-out Python tasks and four chat prompts. Basalt-Ada’s rates combine two passes by total tokens and decode time, with a Python peak of **168.5 tok/s** on `path`.
 
-**Without the drafter**, Basalt-Ada ran Python development tasks and a subset of the chat prompts. The percentages use the stock averages above, so the prompt sets differ.
+| Matched prompts | Stock end-to-end (tok/s) | Basalt-Ada `--spec 16` end-to-end (tok/s) | Basalt-Ada pass 1 decode (tok/s) |
+|---|---:|---:|---:|
+| Python · `session`, `median`, `path`, `groups`, `rle`, `merge` | 13.66 | 101.78 | 125.41 |
+| Chat · `social0` through `social3` | 13.63 | 42.58 | 47.78 |
 
-| Basalt-Ada v1.0.0 | Prompts | Decode (tok/s) | vs stock average |
-|---|---|---:|---:|
-| `--spec 0` | 4 Python `dev` tasks | 19.69 | +34% |
-| `--spec 0` | `social0`, `social1` | 19.92 | +43% |
-
-| Engine at 4K | Load time | PCIe weight spill |
-|---|---:|---:|
-| Stock ExLlamaV3 1.7.6 | 47.6 s warm / 131.9 s cold | — |
-| Basalt-Ada v1.0.0 · `--spec 0` | 5.5 s | 0 MiB |
-| Basalt-Ada v1.0.0 · `--spec 16` | 6.3 s | 0 MiB |
+At 16K Q8 KV, ExLlamaV3 1.7.6 measured **14.72 tok/s** on `session` and **14.29 tok/s** on `social0`.
 
 ### What changed in v1.0.0
 
