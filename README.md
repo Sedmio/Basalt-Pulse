@@ -4,6 +4,8 @@ Ada Lovelace (`sm_89`) performance fork of [Yash456k/Basalt-Ada](https://github.
 
 ## Benchmarks (RTX 4060 Laptop 8 GB, 125 W, Linux)
 
+![Basalt-Pulse 8 GB RTX 4060 Benchmarks](docs/img/basalt-pulse-8gb-benchmark.png)
+
 All rows below were measured on the same machine (Ryzen 7 8745H, 32 GB RAM, RTX 4060 Laptop 8 GB at 125 W, GDDR6 8901 MHz, CUDA 13) using the unmodified [Muse-Ora-1.9-Compact.basalt](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-Ora-1.9bpw-Basalt) (`9.200 GiB`) pack, `--kv int8 --kv-resident host --vram-reserve-mib 64 --max-context 131072 --spec 16` (`0 MiB` PCIe weight spill), and `basalt-bench --seed 42`.
 
 | Build and mode | `pp16384` (tok/s) | `pp32768` (tok/s) | `tg conv` | `tg struct` | `tg prose` |
