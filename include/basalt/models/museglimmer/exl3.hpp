@@ -16,13 +16,18 @@ void exl3_pair_tiles(int type, const void* src, void* dst, int k, int rows, void
 // 8-byte lane of every input-tile / output-pair combination.
 void exl3_reorder_bounded(int type, void* data, int k, int rows, void* scratch, uint64_t scratch_bytes, void* stream);
 
+struct Exl3Projection {
+    int type;
+    const void* weight;
+};
+
 // Combine the separate Q, gate, K and V products or the two MLP inputs.
-// Each matrix keeps its own input transform. Buffers for the four attention
+// Each matrix keeps its own bitrate and input transform. Buffers for the four attention
 // outputs are consecutive. The MLP writes the BF16 SwiGLU result directly.
-void exl3_qgkv(int type, const void* q, const void* gate, const void* key, const void* value, const void* input,
-               float* output, int tokens, int k, int qd, int kd, void* scratch, void* stream);
-void exl3_swiglu(int type, const void* gate, const void* up, const void* input, void* output, int tokens, int k,
-                 int width, void* scratch, void* stream);
+void exl3_qgkv(Exl3Projection q, Exl3Projection gate, Exl3Projection key, Exl3Projection value,
+               const void* input, float* output, int tokens, int k, int qd, int kd, void* scratch, void* stream);
+void exl3_swiglu(Exl3Projection gate, Exl3Projection up, const void* input, void* output, int tokens,
+                 int k, int width, void* scratch, void* stream);
 
 // An output-pair boundary in a reordered trellis. A staged prefix
 // supplies the first rows and the resident suffix includes both scales.

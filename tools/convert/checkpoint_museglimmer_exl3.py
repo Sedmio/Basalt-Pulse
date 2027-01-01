@@ -1,7 +1,7 @@
 """A museglimmer pack from an EXL3 checkpoint of Muse Glimmer 1.5 (ExLlamaV3's safetensors, the format in exl3.py), for
 tools/convert/convert.py --exl3 DIR.  The text model; with --drafter DIR also its DFlash 2 drafter, an EXL3 checkpoint too.
 
-  token_embd.weight     BF16 as stored
+  token_embd.weight     BF16 as stored, rounded from F16 or decoded from EXL3 rings
   output.weight, blk.L.attn_q / attn_gate / attn_k / attn_v / attn_output / ffn_gate / ffn_up / ffn_down.weight
                         EXL3 (type 160 + 2 K, K the bits per weight), shape [k, rows].  The bytes:
                           trellis  uint16 [k/16][R/16][16 K]  as stored
@@ -29,6 +29,7 @@ import exl3 as X
 import exl3_checkpoint as E
 import model_sections as S
 import museglimmer_gguf as GG
+from checkpoint_file import VALUES_PER_JOB
 from model_file import COPY_CHUNK, Stream
 
 A = M.ARCH + "."
@@ -85,7 +86,7 @@ class Plan:
 
     def text(self, ck, g):
         h, qd, kd = g.h, g.n_head * g.hd, g.n_kv * g.hd
-        self.small(ck, "token_embd.weight", M.TEXT + "embed_tokens.weight", [g.n_vocab, h])
+        self.embedding(ck, g.n_vocab, h)
         self.exl3(ck, "output.weight", "lm_head", h, g.n_vocab, pad=True)
         self.norm(ck, "output_norm.weight", M.TEXT + "norm.weight", h, 0.0)
         for l in range(g.n_layers):
@@ -98,6 +99,40 @@ class Plan:
                                       ("attn_output", "self_attn.o_proj", qd, h), ("ffn_gate", "mlp.gate_proj", h, g.ff),
                                       ("ffn_up", "mlp.up_proj", h, g.ff), ("ffn_down", "mlp.down_proj", g.ff, h)):
                 self.exl3(ck, f"{b}{dst}.weight", L + src, k, rows)
+
+    def embedding(self, ck, vocab, h):
+        stem = M.TEXT + "embed_tokens"
+        tr, sg = stem + ".trellis", stem + ".signs"
+        if tr not in ck.t and sg not in ck.t:
+            self.small(ck, "token_embd.weight", stem + ".weight", [vocab, h])
+            return
+
+        groups, remainder = divmod(h, X.RING)
+        if remainder:
+            raise S.ConvertError(f"{stem}: width {h} is not whole rings of {X.RING} values")
+        self.need(ck, sg, "F16", [groups, X.RING])
+        self.need(ck, tr, "I16", None)
+        path, offset, _, shape, _ = ck.t[tr]
+        if len(shape) != 2 or shape[0] != vocab:
+            raise S.ConvertError(f"{tr}: expected {vocab} embedding rows, got {shape}")
+        try:
+            X.ring_bits(shape[1], groups)
+        except X.Exl3Error as e:
+            raise S.ConvertError(f"{tr}: {e}") from None
+        signs = ck.raw(sg).view("<f2").reshape(groups, X.RING)
+        if not np.isfinite(signs).all():
+            raise S.ConvertError(f"{sg} has a non-finite value")
+
+        def chunks():
+            rows = np.memmap(path, dtype="<u2", mode="r", offset=offset, shape=tuple(shape))
+            step = max(1, VALUES_PER_JOB // h)
+            for start in range(0, vocab, step):
+                values = X.embedding_rows(rows[start:start + step], signs)
+                if not np.isfinite(values).all():
+                    raise S.ConvertError(f"{tr}: non-finite embedding in rows {start}..{start + len(values) - 1}")
+                yield GG.bf16(values)
+
+        self.add("token_embd.weight", "BF16", 30, [h, vocab], 2 * vocab * h, chunks, "exl3_rows_to_bf16")
 
     def drafter(self, ck):
         g = self.dg
@@ -182,7 +217,9 @@ def build(a, Job, fingerprint, die) -> None:
     if a.out and pathlib.Path(a.out).exists() and not (a.force or a.dry_run):
         die(f"{a.out} exists (use --force to overwrite)")
     try:
-        ck = E.Exl3Checkpoint(a.exl3)
+        directory = pathlib.Path(a.exl3)
+        single = (directory / "model.safetensors").is_file() and not any(directory.glob("model-*-of-*.safetensors"))
+        ck = E.Exl3Checkpoint(a.exl3, single=single)
         g = M.Geometry(ck, exl3=True)
         dck = E.Exl3Checkpoint(a.drafter, single=True) if a.drafter else None
         plan = Plan(ck, g, dck)

@@ -131,9 +131,9 @@ void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, 
     float* u = g + gate.rows * rows;
     float* tmp = u + gate.rows * rows;
     if (gate.exl3()) {
-        if (bf16 && !gate.transfer && !up.transfer && gate.type == up.type && gate.K == up.K &&
+        if (bf16 && !gate.transfer && !up.transfer && up.exl3() && gate.K == up.K &&
             gate.rows == up.rows && gate.rows % 128 == 0 && rows <= 16) {
-            exl3_swiglu(gate.type, gate.w, up.w, act, bf16, rows, (int) gate.K, (int) gate.rows, g, st);
+            exl3_swiglu({gate.type, gate.w}, {up.type, up.w}, act, bf16, rows, (int) gate.K, (int) gate.rows, g, st);
             return;
         }
         for (const Mat* m : {&gate, &up})

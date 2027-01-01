@@ -397,10 +397,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             float* k = gate + qd * rows;
             float* v = k + kd * rows;
             if (g_.exl3 && rows <= 16 && qd % 128 == 0 && kd % 128 == 0 &&
-                w.q.type == w.attn_gate.type && w.q.type == w.k.type && w.q.type == w.v.type &&
+                w.q.exl3() && w.attn_gate.exl3() && w.k.exl3() && w.v.exl3() &&
                 !w.q.transfer && !w.attn_gate.transfer && !w.k.transfer && !w.v.transfer) {
-                exl3_qgkv(w.q.type, w.q.w, w.attn_gate.w, w.k.w, w.v.w, x.act, x.qg,
-                          rows, E, qd, kd, x.ws.partial, st);
+                exl3_qgkv({w.q.type, w.q.w}, {w.attn_gate.type, w.attn_gate.w}, {w.k.type, w.k.w}, {w.v.type, w.v.w},
+                          x.act, x.qg, rows, E, qd, kd, x.ws.partial, st);
             } else {
                 native_product(w.q, x.act, x.qg, rows, x.ws, st);
                 native_product(w.attn_gate, x.act, gate, rows, x.ws, st);

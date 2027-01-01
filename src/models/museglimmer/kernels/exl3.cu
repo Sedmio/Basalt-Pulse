@@ -71,15 +71,21 @@ __device__ __forceinline__ void unpack(const uint32_t* tile, int lane, uint32_t 
     a[3] = values(state[6], state[7]);
 }
 
-template<int K2, int Groups, int Tiles>
-__device__ __forceinline__ void dense_block(int block, const uint32_t* w, const uint2* x, float* y, float* tail, int ld, int tokens, int k, int rows, int padded, int origin = 0) {
+// A block decodes a single rate. All specializations reuse the same
+// double buffer, then overlay the four warp partials for reduction.
+template<int Words>
+union __align__(16) DenseCache {
+    uint32_t slab[4][2][Words];
+    float part[4][2][4][32];
+};
+static_assert(sizeof(DenseCache<128>) == 4096);
+
+template<int K2, int Groups, int Tiles, int Words>
+__device__ __forceinline__ void dense_block(DenseCache<Words>& cache, int block, const uint32_t* w, const uint2* x,
+                                            float* y, float* tail, int ld, int tokens, int k, int rows, int padded,
+                                            int origin = 0) {
     constexpr int warps = 4, tile_words = 4 * K2, tiles = Tiles;
-    static_assert(tiles * 2 * K2 <= 32);
-    union __align__(16) Shared {
-        uint32_t slab[warps][2][tiles * tile_words * 2];
-        float part[warps][2][4][32];
-    };
-    __shared__ Shared cache;
+    static_assert(tiles * tile_words * 2 <= Words && Words <= 128);
     auto& slab = cache.slab;
     auto& part = cache.part;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -151,7 +157,8 @@ __global__ void __launch_bounds__(128, 4) dense(const uint32_t* w, const uint2* 
     const int first = resident.first_row / 32;
     const bool cached = resident.data && int(blockIdx.x) >= first;
     const auto* part = cached ? static_cast<const uint32_t*>(resident.data) : w;
-    dense_block<K2, Groups, Tiles>(blockIdx.x, part, x, y, tail, ld, tokens, k, rows, padded, cached ? first : 0);
+    __shared__ DenseCache<8 * K2 * Tiles> cache;
+    dense_block<K2, Groups, Tiles>(cache, blockIdx.x, part, x, y, tail, ld, tokens, k, rows, padded, cached ? first : 0);
 }
 
 // INT8 block-pair layout and trellis conversion adapted from Ember Engine,
@@ -359,8 +366,8 @@ void prepare_i8(const void* input, const half* a, const half* b, int8_t* q, floa
 }
 
 template<class Launch>
-void dispatch_i8(int type, const Launch& run) {
-    switch (type - 160) {
+void dispatch_rate(int rate, const Launch& run) {
+    switch (rate) {
     case 3: run.template operator()<3>(); break;
     case 4: run.template operator()<4>(); break;
     case 5: run.template operator()<5>(); break;
@@ -386,14 +393,14 @@ __global__ void output_rows(float* y, const float* tail, const half* svh, int ld
 // The switch keeps all pointers in kernel parameters, with one choice per CTA.
 struct Bundle {
     const uint32_t *a, *b, *c, *d;
-    int k, width, kv, tokens, rate;
+    int k, width, kv, tokens, rate[4];
 
-    __device__ const uint32_t* weight(int z) const {
+    __host__ __device__ const uint32_t* weight(int z) const {
         return z < 2 ? (z ? b : a) : (z == 2 ? c : d);
     }
     __device__ const half* suh(int z) const {
         const int rows = z < 2 ? width : kv;
-        return reinterpret_cast<const half*>(weight(z) + size_t(k) * rows * rate / 64);
+        return reinterpret_cast<const half*>(weight(z) + size_t(k / 64) * (rows * rate[z]));
     }
     __device__ int base(int z) const {
         return z < 2 ? z * width : 2 * width + (z - 2) * kv;
@@ -403,7 +410,7 @@ struct Bundle {
     }
 };
 
-__global__ void group_inputs(Bundle b, const __nv_bfloat16* input, half* x) {
+__global__ void group_inputs(const __grid_constant__ Bundle b, const __nv_bfloat16* input, half* x) {
     __shared__ float sm[128];
     const int z = blockIdx.z, i = threadIdx.x, col = blockIdx.x * 128 + i;
     const int packed = (z * b.k / 16 * b.tokens + (col / 16 * b.tokens + blockIdx.y)) * 16 + sq::frag_pos(i & 15);
@@ -411,20 +418,26 @@ __global__ void group_inputs(Bundle b, const __nv_bfloat16* input, half* x) {
     x[packed] = __float2half_rn(bk::fwht128(v, sm, i));
 }
 
-template<int K2, int Groups, int Tiles = 2>
-__global__ void __launch_bounds__(128, 4) group_dense(Bundle b, const uint2* x, float* out) {
-    const int z = b.index(32 * blockIdx.x);
+template<int K2, int Groups, int Tiles, int Words>
+__device__ __forceinline__ void group_block(DenseCache<Words>& cache, const Bundle& b, int z, const uint2* x, float* out) {
     const int cols = z < 2 ? b.width : b.kv;
-    dense_block<K2, Groups, Tiles>(blockIdx.x - b.base(z) / 32, b.weight(z), x + z * b.k * b.tokens / 4,
-                       out + b.base(z) * b.tokens, nullptr, cols, b.tokens, b.k, cols, cols);
+    dense_block<K2, Groups, Tiles>(cache, blockIdx.x - b.base(z) / 32, b.weight(z), x + z * b.k * b.tokens / 4,
+                                  out + b.base(z) * b.tokens, nullptr, cols, b.tokens, b.k, cols, cols);
 }
 
-__global__ void group_output(Bundle b, float* y) {
+template<int K2, int Groups, int Tiles = 2>
+__global__ void __launch_bounds__(128, 4) group_dense(Bundle b, const uint2* x, float* out) {
+    __shared__ DenseCache<8 * K2 * Tiles> cache;
+    group_block<K2, Groups, Tiles>(cache, b, b.index(32 * blockIdx.x), x, out);
+}
+
+__global__ void group_output(const __grid_constant__ Bundle b, float* y) {
     __shared__ float sm[128];
     const int i = threadIdx.x, off = blockIdx.x * 128 + i, z = b.index(off);
     const int cols = z < 2 ? b.width : b.kv, col = off - b.base(z);
     const int idx = b.base(z) * b.tokens + blockIdx.y * cols + col;
-    y[idx] = bk::fwht128(y[idx], sm, i) * __half2float(b.suh(z)[b.k + col]);
+    const float scale = __half2float(b.suh(z)[b.k + col]);
+    y[idx] = bk::fwht128(y[idx], sm, i) * scale;
 }
 
 __global__ void group_swiglu(Bundle b, const float* y, __nv_bfloat16* out) {
@@ -437,39 +450,72 @@ __global__ void group_swiglu(Bundle b, const float* y, __nv_bfloat16* out) {
 
 // Four consecutive tile pairs keep the copy pipeline busy at low bit
 // rates. Use two for wider encodings or a final partial group.
-template<int N, class Launch>
-void launch_decode(int k, const Launch& launch) {
-    if constexpr (N <= 4) {
-        if (k % (64 * 4) == 0) {
-            launch.template operator()<N, 4>();
-            return;
+template<class Launch>
+void dispatch_decode(int rate, int k, const Launch& launch) {
+    dispatch_rate(rate, [&]<int N>() {
+        if constexpr (N <= 4) {
+            if (k % 256 == 0) return launch.template operator()<N, 4>();
         }
+        launch.template operator()<N, 2>();
+    });
+}
+
+template<int Groups>
+__global__ void __launch_bounds__(128, 4) group_dense_mixed(const __grid_constant__ Bundle b, const uint2* x, float* out) {
+    __shared__ DenseCache<128> cache;
+    const int z = b.index(32 * blockIdx.x);
+    const auto run = [&]<int N>() {
+        if constexpr (N <= 4) {
+            if (b.k % 256 == 0) return group_block<N, Groups, 4>(cache, b, z, x, out);
+        }
+        group_block<N, Groups, 2>(cache, b, z, x, out);
+    };
+    switch (b.rate[z]) {
+    case 3: run.template operator()<3>(); break;
+    case 4: run.template operator()<4>(); break;
+    case 5: run.template operator()<5>(); break;
+    case 6: run.template operator()<6>(); break;
+    case 7: run.template operator()<7>(); break;
+    case 8: run.template operator()<8>(); break;
     }
-    launch.template operator()<N, 2>();
 }
 
 void grouped(Bundle b, const void* input, float* y, void* scratch, cudaStream_t st) {
     if (b.k <= 0 || b.k % 128 || b.width <= 0 || b.width % 128 || b.kv < 0 || b.kv % 128 ||
-        b.tokens < 1 || b.tokens > 16 || b.rate < 3 || b.rate > 8)
+        b.tokens < 1 || b.tokens > 16)
         basalt::throw_invalid("museglimmer: invalid grouped EXL3 product");
     const int groups = b.kv ? 4 : 2;
+    bool uniform = true;
+    for (int z = 0; z < groups; ++z) {
+        if (b.rate[z] < 3 || b.rate[z] > 8) basalt::throw_invalid("museglimmer: invalid grouped EXL3 rate");
+        uniform &= b.rate[z] == b.rate[0];
+    }
     group_inputs<<<dim3(b.k / 128, b.tokens, groups), 128, 0, st>>>(
         b, static_cast<const __nv_bfloat16*>(input), static_cast<half*>(scratch));
-    const auto run = [&]<int N, int Tiles>() {
-        const int blocks = (b.width + b.kv) / 16;
-        if (b.tokens > 8)
-            group_dense<N, 2, Tiles><<<blocks, 128, 0, st>>>(b, static_cast<const uint2*>(scratch), y);
-        else
-            group_dense<N, 1, Tiles><<<blocks, 128, 0, st>>>(b, static_cast<const uint2*>(scratch), y);
+    const auto* x = static_cast<const uint2*>(scratch);
+    const int blocks = (b.width + b.kv) / 16;
+    const auto launch = [&]<int Groups>() {
+        if (uniform) {
+            dispatch_decode(b.rate[0], b.k, [&]<int N, int Tiles>() {
+                group_dense<N, Groups, Tiles><<<blocks, 128, 0, st>>>(b, x, y);
+            });
+        } else if (b.kv) {
+            group_dense_mixed<Groups><<<blocks, 128, 0, st>>>(b, x, y);
+        } else {
+            // Wide MLP projections fill the grid independently. Keep the packed
+            // input and raw output slices identical to those used by group_block.
+            for (int z = 0; z < 2; ++z) {
+                const auto* in = x + z * b.k * b.tokens / 4;
+                auto* out = y + z * b.width * b.tokens;
+                dispatch_decode(b.rate[z], b.k, [&]<int N, int Tiles>() {
+                    dense<N, Groups, Tiles><<<b.width / 32, 128, 0, st>>>(
+                        b.weight(z), in, out, nullptr, b.width, b.tokens, b.k, b.width, b.width, {});
+                });
+            }
+        }
     };
-    switch (b.rate) {
-    case 3: launch_decode<3>(b.k, run); break;
-    case 4: launch_decode<4>(b.k, run); break;
-    case 5: launch_decode<5>(b.k, run); break;
-    case 6: launch_decode<6>(b.k, run); break;
-    case 7: launch_decode<7>(b.k, run); break;
-    case 8: launch_decode<8>(b.k, run); break;
-    }
+    if (b.tokens > 8) launch.template operator()<2>();
+    else launch.template operator()<1>();
 }
 
 // [input tile, output pair, band, words] to [output pair, warp, input step, band, words].
@@ -501,19 +547,20 @@ __global__ void stripe_write(const uint2* src, uint2* dst, int n, int stride, in
 }
 }  // namespace
 
-void exl3_qgkv(int type, const void* q, const void* gate, const void* key, const void* value, const void* input,
-               float* output, int tokens, int k, int qd, int kd, void* scratch, void* stream) {
-    const Bundle b{static_cast<const uint32_t*>(q), static_cast<const uint32_t*>(gate),
-                   static_cast<const uint32_t*>(key), static_cast<const uint32_t*>(value), k, qd, kd, tokens, type - 160};
+void exl3_qgkv(Exl3Projection q, Exl3Projection gate, Exl3Projection key, Exl3Projection value,
+               const void* input, float* output, int tokens, int k, int qd, int kd, void* scratch, void* stream) {
+    const Bundle b{static_cast<const uint32_t*>(q.weight), static_cast<const uint32_t*>(gate.weight),
+                   static_cast<const uint32_t*>(key.weight), static_cast<const uint32_t*>(value.weight),
+                   k, qd, kd, tokens, {q.type - 160, gate.type - 160, key.type - 160, value.type - 160}};
     auto st = static_cast<cudaStream_t>(stream);
     grouped(b, input, output, scratch, st);
     group_output<<<dim3((qd + kd) / 64, tokens), 128, 0, st>>>(b, output);
 }
 
-void exl3_swiglu(int type, const void* gate, const void* up, const void* input, void* output, int tokens, int k,
-                 int width, void* scratch, void* stream) {
-    const Bundle b{static_cast<const uint32_t*>(gate), static_cast<const uint32_t*>(up),
-                   nullptr, nullptr, k, width, 0, tokens, type - 160};
+void exl3_swiglu(Exl3Projection gate, Exl3Projection up, const void* input, void* output, int tokens,
+                 int k, int width, void* scratch, void* stream) {
+    const Bundle b{static_cast<const uint32_t*>(gate.weight), static_cast<const uint32_t*>(up.weight),
+                   nullptr, nullptr, k, width, 0, tokens, {gate.type - 160, up.type - 160}};
     auto st = static_cast<cudaStream_t>(stream);
     auto* y = static_cast<float*>(scratch);
     grouped(b, input, y, y + 2 * width * tokens, st);
@@ -563,7 +610,7 @@ void exl3_dense(int type, const void* weight, const void* input, bool bf16, floa
         auto* scales = reinterpret_cast<float*>(codes + tokens * k);
         prepare_i8<float>(input, suh, nullptr, codes, scales, k, tokens, st);
         const dim3 grid(rows / 32, tokens / 64);
-        dispatch_i8(type, [&]<int N>() {
+        dispatch_rate(type - 160, [&]<int N>() {
             prompt_i8_dense<N><<<grid, 128, 0, st>>>(static_cast<const uint4*>(weight), reinterpret_cast<uint2*>(codes),
                                                      scales, output, k, ld, tokens, resident);
         });
@@ -591,14 +638,7 @@ void exl3_dense(int type, const void* weight, const void* input, bool bf16, floa
         else
             dense<N, 1, Tiles><<<grid, 128, 0, st>>>(w, x, output, tail, ld, tokens, k, rows, padded, resident);
     };
-    switch (type - 160) {
-    case 3: launch_decode<3>(k, run); break;
-    case 4: launch_decode<4>(k, run); break;
-    case 5: launch_decode<5>(k, run); break;
-    case 6: launch_decode<6>(k, run); break;
-    case 7: launch_decode<7>(k, run); break;
-    case 8: launch_decode<8>(k, run); break;
-    }
+    dispatch_decode(type - 160, k, run);
     const dim3 post(padded / 128, tokens);
     if (softcap > 0.f)
         output_rows<true><<<post, 128, 0, st>>>(output, tail, suh + k, ld, rows, padded, multiplier, softcap);
@@ -628,10 +668,10 @@ void exl3_draft_product(int type, const void* weight, const void* input, float* 
         else
             draft_dense<N, 1><<<grid, 128, 0, st>>>(weight, up, x, scales, output, k, rows, tokens);
     };
-    dispatch_i8(type, mm);
+    dispatch_rate(type - 160, mm);
     if (up) {
         Bundle b{static_cast<const uint32_t*>(weight), static_cast<const uint32_t*>(up), nullptr, nullptr,
-                 k, rows, 0, tokens, type - 160};
+                 k, rows, 0, tokens, {type - 160, type - 160}};
         group_swiglu<<<dim3(rows / 128, tokens), 128, 0, st>>>(b, output, static_cast<__nv_bfloat16*>(activated));
     } else {
         output_rows<false><<<dim3(rows / 128, tokens), 128, 0, st>>>(output, nullptr, suh(weight) + k, rows, rows, rows, 1.f, 0.f);

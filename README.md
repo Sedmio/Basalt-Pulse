@@ -14,7 +14,18 @@ Fork issues and pull requests: [KurrynDev13/Basalt-Ada](https://github.com/Kurry
 
 ## Muse Glimmer 1.5 EXL3 on 8 GB VRAM
 
-This branch adds a dense EXL3 runner and signed INT8 Tensor Core five-layer DFlash-2 assistant for **Muse Glimmer 1.5 30B** on a single 8 GB RTX 40-series GPU and 16 GB laptop RAM, with zero SSD expert streaming and ~1.33 GiB peak engine RAM. See [Muse Glimmer 1.5 EXL3 on Ada](docs/models/museglimmer-exl3.md) and the ready-to-run pack at [yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt).
+**[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** runs Muse Glimmer 1.5 30B with the Ora 1.9 bpw target and an embedded DFlash-2 assistant. On an RTX 4060 Laptop GPU (8 GB, 90 W) with 16 GB system RAM, the recommended pack had **0 MiB PCIe weight spill** at 4K, 5K and 16K with INT8 KV.
+
+![Basalt-Ada v1.0.0 8 GB Benchmarks](docs/img/muse-8gb-v1-benchmark-card.png)
+
+| Release and single-file pack | Size | Python (tok/s) | Chat (tok/s) | HumanEval base | HumanEval+ strict |
+|---|---:|---:|---:|---:|---:|
+| **v1.0.0 · [Ora 1.9 bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-Ora-1.9bpw-Basalt) (recommended)** | 9.200 GiB | **112.96** | **44.78** | **162/164** | **153/164** |
+| v0.10.0 · [SC-QAD 1.93 bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt) | 9.661 GiB | 98.94 | 39.31 | 159/164 | 151/164 |
+
+Python and chat show weighted 4K decode rates across 12 prompts each, run twice with exact greedy decoding. On the smaller matched sets, v1.0.0 with DFlash-2 ran **8.03x** as fast as stock ExLlamaV3 1.7.6 on Python and **3.36x** as fast on chat with the same Ora weights.
+
+[Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [Muse branch](https://github.com/Yash456k/Basalt-Ada/tree/muse-exl3-ada)
 
 ## What Basalt-Ada Adds Over Upstream
 

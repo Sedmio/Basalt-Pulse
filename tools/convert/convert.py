@@ -122,8 +122,8 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      --vision-from DIR
 
 From an EXL3 checkpoint of Muse Glimmer 1.5 (no --sections-from; tools/convert/checkpoint_museglimmer_exl3.py)
-  --exl3 DIR         the text model: every EXL3 matrix keeps its trellis and scale vectors byte for byte, the embedding its
-                     BF16 rows; norms F32. Metadata and tokenizer from DIR. No vision
+  --exl3 DIR         the text model in model.safetensors or numbered shards. EXL3 projections keep their original bytes.
+                     Embeddings (BF16, F16 or EXL3 rings) are stored as BF16, norms as F32. Metadata and tokenizer from DIR. No vision
   --drafter DIR      its DFlash 2 drafter, an EXL3 checkpoint too (model.safetensors), as dflash.* tensors
   --dry-run          print the sections' sizes; writes nothing
   --verify PACK      with --exl3 DIR (and the same --drafter DIR): compare every tensor of PACK with the checkpoint's

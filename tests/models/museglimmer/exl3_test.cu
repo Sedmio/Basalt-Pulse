@@ -1,9 +1,11 @@
 #include "basalt/models/museglimmer/exl3.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -182,28 +184,28 @@ static bool trial(int rate, int k, int n) {
 }
 // Compare the grouped kernels to independent calls with different input and
 // output scales. Include partial final rows and two narrower KV projections.
-__global__ void reference_swiglu(const float* g, __nv_bfloat16* out, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2bfloat16_rn(g[i] / (1.0f + expf(-g[i])) * g[i + n]);
-}
-
-static bool group_trial(int rate) {
-    const int k = rate == 4 ? 6656 : 512;
-    constexpr int q = 384, kv = 128, max_t = 16, width = 2 * q + 2 * kv;
-    std::mt19937 rand(142 + rate);
+static bool group_trial(std::array<int, 4> rate, int k, int q, int kv) {
+    constexpr int max_t = 16;
+    const int width = 2 * q + 2 * kv, count = kv ? 4 : 2;
+    std::mt19937 rand(142 + rate[0]);
     void* weight[4];
-    for (int j = 0; j < 4; ++j) {
+    mg::Exl3Projection proj[4];
+    for (int j = 0; j < count; ++j) {
         const int n = j < 2 ? q : kv;
-        const size_t bytes = mg::exl3_bytes(160 + rate, k, n);
+        const size_t bytes = mg::exl3_bytes(160 + rate[j], k, n);
         std::vector<uint32_t> data(bytes / 4);
         for (auto& i : data) i = rand();
-        auto* scale = reinterpret_cast<half*>(data.data() + k * n * rate / 64);
+        auto* scale = reinterpret_cast<half*>(data.data() + size_t(k) * n * rate[j] / 64);
         for (int i = 0; i < k + n; ++i) scale[i] = __float2half(float(rand() % 128 + 1) / (i < k ? 2048.f : 96.f));
         CHECK(cudaMalloc(&weight[j], bytes));
+        proj[j] = {160 + rate[j], weight[j]};
         CHECK(cudaMemcpy(weight[j], data.data(), bytes, cudaMemcpyHostToDevice));
     }
     std::vector<__nv_bfloat16> input(max_t * k);
     for (auto& v : input) v = __float2bfloat16(float(int(rand() % 257) - 128) / 64.f);
+    // The first row must also be identical in the second MMA token group.
+    std::copy_n(input.begin(), k, input.begin() + 8 * k);
+    std::vector<uint32_t> first_qgkv, first_swiglu;
     __nv_bfloat16 *x, *h, *ref;
     float *out, *one, *work;
     CHECK(cudaMalloc(&x, input.size() * 2));
@@ -212,39 +214,58 @@ static bool group_trial(int rate) {
     CHECK(cudaMalloc(&ref, max_t * q * 2));
     CHECK(cudaMalloc(&one, max_t * width * 4));
     CHECK(cudaMalloc(&out, max_t * width * 4));
-    CHECK(cudaMalloc(&work, max_t * (2 * q + k) * 4));
+    // QGKV needs four half inputs, SwiGLU two float outputs plus two half inputs.
+    CHECK(cudaMalloc(&work, max_t * std::max(2 * k, 2 * q + k) * sizeof(float)));
     for (int t : {1, 7, 8, 9, 15, 16}) {
         int base = 0;
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < count; ++j) {
             const int n = j < 2 ? q : kv;
-            mg::exl3_dense(160 + rate, weight[j], x, true, one + base, n, t, k, n, work, nullptr);
+            mg::exl3_dense(proj[j].type, weight[j], x, true, one + base, n, t, k, n, work, nullptr);
             base += n * t;
         }
-        mg::exl3_qgkv(160 + rate, weight[0], weight[1], weight[2], weight[3], x, out, t, k, q, kv, work, nullptr);
         std::vector<uint32_t> have(t * width), want(t * width);
-        CHECK(cudaMemcpy(have.data(), out, have.size() * 4, cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(want.data(), one, want.size() * 4, cudaMemcpyDeviceToHost));
-        if (have != want) return false;
-        reference_swiglu<<<(t * q + 255) / 256, 256>>>(one, ref, t * q);
-        mg::exl3_swiglu(160 + rate, weight[0], weight[1], x, h, t, k, q, work, nullptr);
+        if (kv) {
+            mg::exl3_qgkv(proj[0], proj[1], proj[2], proj[3], x, out, t, k, q, kv, work, nullptr);
+            CHECK(cudaMemcpy(have.data(), out, have.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(want.data(), one, want.size() * 4, cudaMemcpyDeviceToHost));
+            if (have != want) {
+                std::printf("QGKV mismatch at rates %d/%d/%d/%d, tokens %d\n", rate[0], rate[1], rate[2], rate[3], t);
+                return false;
+            }
+            if (t == 1) first_qgkv = have;
+            for (int j = 0, offset = 0; j < count; ++j) {
+                const int n = j < 2 ? q : kv;
+                for (int row = 0; row < t; row += 8)
+                    if (!std::equal(first_qgkv.begin() + offset, first_qgkv.begin() + offset + n,
+                                    have.begin() + offset * t + row * n)) return false;
+                offset += n;
+            }
+        }
+        basalt::kernels::swiglu_bf16(one, one + t * q, ref, t, q, q, nullptr);
+        mg::exl3_swiglu(proj[0], proj[1], x, h, t, k, q, work, nullptr);
         have.resize(t * q / 2);
         want.resize(have.size());
         CHECK(cudaMemcpy(have.data(), h, have.size() * 4, cudaMemcpyDeviceToHost));
         CHECK(cudaMemcpy(want.data(), ref, want.size() * 4, cudaMemcpyDeviceToHost));
-        if (have != want) return false;
-        if (k == 6656) {
-            // Different random inputs in every lane, including the second
-            // eight rows. Check both draft matrices against separate calls.
+        if (have != want) {
+            std::printf("SwiGLU mismatch at rates %d/%d, tokens %d\n", rate[0], rate[1], t);
+            return false;
+        }
+        if (t == 1) first_swiglu = have;
+        for (int row = 0; row < t; row += 8)
+            if (!std::equal(first_swiglu.begin(), first_swiglu.end(), have.begin() + row * q / 2)) return false;
+        if (k == 6656 && rate[0] == rate[1]) {
+            // Check both draft matrices against separate calls.
             for (int j = 0; j < 2; ++j)
-                mg::exl3_draft_product(160 + rate, weight[j], x, one + j * t * q, t, k, q, work, nullptr);
-            reference_swiglu<<<(t * q + 255) / 256, 256>>>(one, ref, t * q);
-            mg::exl3_draft_product(160 + rate, weight[0], x, out, t, k, q, work, nullptr, weight[1], h);
+                mg::exl3_draft_product(proj[j].type, weight[j], x, one + j * t * q, t, k, q, work, nullptr);
+            basalt::kernels::swiglu_bf16(one, one + t * q, ref, t, q, q, nullptr);
+            mg::exl3_draft_product(proj[0].type, weight[0], x, out, t, k, q, work, nullptr, weight[1], h);
             CHECK(cudaMemcpy(have.data(), h, have.size() * 4, cudaMemcpyDeviceToHost));
             CHECK(cudaMemcpy(want.data(), ref, want.size() * 4, cudaMemcpyDeviceToHost));
             if (have != want) return false;
         }
     }
-    for (void* w : weight) CHECK(cudaFree(w));
+    for (int j = 0; j < count; ++j) CHECK(cudaFree(weight[j]));
     CHECK(cudaFree(x)); CHECK(cudaFree(h)); CHECK(cudaFree(ref));
     CHECK(cudaFree(out)); CHECK(cudaFree(one)); CHECK(cudaFree(work));
     return true;
@@ -254,7 +275,15 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     for (int rate = 3; rate <= 8; ++rate)
-        if (!group_trial(rate) || !trial(rate, rate == 4 ? 6656 : 256, rate == 8 ? 192 : 256)) return 1;
+        if (!group_trial({rate, rate, rate, rate}, rate == 4 ? 6656 : 512, 384, 128) ||
+            !trial(rate, rate == 4 ? 6656 : 256, rate == 8 ? 192 : 256)) return 1;
+    constexpr std::array<int, 4> attention[] = {{3, 3, 3, 6}, {3, 3, 4, 6}, {3, 3, 4, 7}, {4, 4, 5, 8}, {4, 4, 6, 8}};
+    for (auto rates : attention)
+        if (!group_trial(rates, 6656, 4096, 256)) return 1;
+    for (int up : {4, 5})
+        if (!group_trial({3, up}, 6656, 19968, 0)) return 1;
+    // Distinct Q and gate rates and a K that requires two-tile loads.
+    if (!group_trial({4, 3, 8, 5}, 384, 384, 128)) return 1;
     if (!trial(3, 19968, 256) || !trial(6, 4096, 256) || !trial(8, 6656, 256)) return 1;
     if (!trial(5, 6656, 384) || !trial(7, 6656, 256)) return 1;
     if (!trial(3, 384, 128) || !trial(8, 128, 192)) return 1;
