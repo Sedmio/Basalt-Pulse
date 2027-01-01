@@ -1,6 +1,89 @@
-# Basalt-Ada (`muse-exl3-ada`)
+# Basalt-Pulse
 
-Fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0)) focused on running **Muse Glimmer 1.5 30B Dense EXL3** on a single **8 GB NVIDIA Ada Lovelace (`sm_89`) GPU**. **[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** pairs dense EXL3 weights, mixed-bitrate QGKV + SwiGLU CUDA fusion, and a 5-layer `439 MiB` DFlash-2 speculative drafter so the recommended single-file pack runs on an RTX 4060 Laptop (8 GB, 90 W, 16 GB RAM) with **0 MiB PCIe weight spill** at 4K, 5K, and 16K (`--kv int8`).
+Ada Lovelace (`sm_89`) performance fork of [Yash456k/Basalt-Ada](https://github.com/Yash456k/Basalt-Ada) ([KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada), upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0)) focused on maximizing **Muse Glimmer 1.5 30B EXL3** prefill and decode efficiency on **8 GB RTX 40-series GPUs** without extra weight quantization or extra VRAM allocation.
+
+## Benchmarks (RTX 4060 Laptop 8 GB, 125 W, Linux)
+
+All rows below were measured on the same machine (Ryzen 7 8745H, 32 GB RAM, RTX 4060 Laptop 8 GB at 125 W, GDDR6 8901 MHz, CUDA 13) using the unmodified [Muse-Ora-1.9-Compact.basalt](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-Ora-1.9bpw-Basalt) (`9.200 GiB`) pack, `--kv int8 --kv-resident host --vram-reserve-mib 64 --max-context 131072 --spec 16` (`0 MiB` PCIe weight spill), and `basalt-bench --seed 42`.
+
+| Build and mode | `pp16384` (tok/s) | `pp32768` (tok/s) | `tg conv` | `tg struct` | `tg prose` |
+|---|---:|---:|---:|---:|---:|
+| Stock Basalt-Ada v1.0.0 (FP16 prefill) | 660 | 641 | 91 | 426 | 70 |
+| Stock Basalt-Ada v1.0.0 (`--prompt-int8`) | 1,050 | 1,010 | 90 | 420 | 68 |
+| **Basalt-Pulse (`--prompt-int8`)** | **1,309** *(+24.7% vs stock i8, 1.98x vs FP16)* | **1,229** *(+21.7% vs stock i8, 1.92x vs FP16)* | **91** *(99 cold)* | **422** *(430 cold)* | **69** |
+
+*Note: `Basalt-Pulse` row above ran thermally warm (`~84 C`) at the end of a back-to-back 6-minute sweep; cold `pp16384` reaches `1,357 tok/s` and short `7K` prompt chunks reach `1,415 tok/s`.*
+
+Long-context retrieval and multi-tier cache checks (`Muse-Ora-1.9-Compact.basalt`, `128K` context, `--prompt-int8 --spec 16 --ablate`):
+
+| Workload | Prefill | Decode | Verification |
+|---|---:|---:|---|
+| 37K needle-in-a-haystack (cold) | **1,244–1,294 tok/s** (`27.8–30.5 s`) | **160 tok/s** | Exact match |
+| 118K needle-in-a-haystack (cold) | **938 tok/s** (`125.7 s`) | **80 tok/s** | Exact match |
+| 36K cached multi-turn follow-up (RAM+NVMe cache) | **0.1 s TTFT** (`35,893` cached tok) | 54–70 tok/s | Exact match |
+| 36K new single-turn same prefix (`--prompt-cache-every 8192`) | **9.6 s TTFT** (`24,576` cached tok) | 71 tok/s | Exact match |
+| 5-task executable coding suite (Python / Rust / C11 ASan+UBSan) | 1,150–1,354 tok/s | **110–219 tok/s** (peak `290`) | **4/5 PASS** (matches stock) |
+
+## What Basalt-Pulse Adds Over Basalt-Ada v1.0.0
+
+All changes are contained in 11 files (`include/basalt/models/museglimmer/` and `src/models/museglimmer/`), verified with `cuobjdump` for **0 register spills** in `exl3.cu`:
+
+- **L2-resident striped EXL3 -> INT8 `cublasLt` prefill (`exl3.cu`, `prompt.cpp`, `model.hpp`):** replaces the custom `prompt_i8_dense` GEMM on full prompt chunks (`prompt_chunk = 512`) with a bank-conflict-free XOR-swizzled `dequant_exl3_i8` kernel feeding zero-workspace `cublasLtMatmul` (`CUBLAS_COMPUTE_32I`). Strip heights (`1536` for `gate/up`, `384` for `down`, `3072` for `Q/O`) align to 24-SM wave counts while keeping `W_strip + X_i8 + Y_strip` inside Ada's 32 MiB L2 cache (108–120 TOPS measured, 95–97% of RTX 4060 Laptop dense INT8 peak), reusing idle `PromptPath` buffers (`0` bytes extra VRAM).
+- **L2-interleaved FP32 SwiGLU strip fusion (`exl3_prompt_mlp_i8`):** consumes `gate` and `up` INT32 strips directly from L2 into exact FP32 Hadamard-rotated hidden states with explicit `[-127, 127]` INT8 clamping (`6.5e-5` RMS relative diff vs stock `prompt_int8`, no sign-flip overflow).
+- **Decode tail-wave & launch-overhead reductions (`exl3.cu`, `attn.cu`, `glue.cu`, `session_forward.cpp`):**
+  - Deterministic Split-K (`SK=3` on `mlp_down`, `SK=2` on `o_proj`) to eliminate 16-CTA tail waves on 24 SMs.
+  - Deeper `cp.async` pipelining (`Tiles=8` at 1.5 bpw, `Tiles=4` at 2–3 bpw), LPTF heavy-bitrate-first scheduling in `group_dense_mixed` (`K/V` before `Q/Gate`), and single-launch dual-rate `group_dense_pair` for MLP `gate+up`.
+  - Direct epilogue fusions: `attn_merge_kernel` -> EXL3 Hadamard+frag pack (skips 52 `input_rows(w.o)` launches), `group_swiglu_pack_down` -> packed `down` input (skips 52 `input_rows(w.down)` launches), and single-pass `exl3_post_sublayer_6656` combining Split-K/INT32 scaling, register FWHT, optional `--ablate`, post-norm residual add, and next RMSNorm.
+- **DFlash-2 drafter optimizations (`drafter.hpp`, `batch_draft.cpp`, `exl3.cu`):** paired single-launch K+V projection (`exl3_draft_pair`) and INT8 Tensor Core draft head (`exl3_draft_head` for `202048x6656`).
+
+## Build and Run (Linux, `sm_89`)
+
+Requires an NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series), R580+ driver, CUDA 13 toolkit/cuBLAS, CMake 3.30+, Ninja, and GCC 13+.
+
+```sh
+git clone https://github.com/Sedmio/Basalt-Pulse && cd Basalt-Pulse
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=museglimmer
+cmake --build build -j --target basalt basalt-bench
+```
+
+*(Pass `-DBASALT_MODELS=all` to build all upstream Basalt models.)*
+
+Serve `Muse-Ora-1.9-Compact.basalt` at 128K context with INT8 host KV, L2-striped INT8 prefill, DFlash-2, and multi-tier RAM + NVMe conversation caching:
+
+```sh
+bin/basalt serve \
+  --model models/Muse-Ora-1.9-Compact.basalt \
+  --max-context 131072 \
+  --kv int8 --kv-resident host \
+  --prompt-int8 --vram-reserve-mib 64 --spec 16 \
+  --prompt-cache 8 --prompt-cache-every 8192 \
+  --conversation-cache-mib 4096 --conversation-cache-slots 8 \
+  --conversation-cache-disk-mib 32768 --conversation-cache-dir ./cache/muse
+```
+
+*(On Linux systemd services, set `LimitMEMLOCK=infinity` so the RAM conversation cache can page-lock without hitting the default 8 MiB `mlock` cap.)*
+
+Reproduce the 128K `basalt-bench` table:
+
+```sh
+bin/basalt-bench --model models/Muse-Ora-1.9-Compact.basalt \
+  -t conv,struct,prose -p 16384,32768 --seed 42 -- \
+  --kv int8 --kv-resident host --vram-reserve-mib 64 --max-context 131072 --spec 16 --prompt-int8
+```
+
+## Scope and Limitations
+
+- L2 strip heights (`choose_l2_strip_rows`) and Split-K shapes (`6656`, `19968`) are tuned for 24-SM / 32 MiB L2 Ada GPUs (RTX 4060 / 4060 Laptop) running Muse Glimmer 1.5 EXL3; other shapes and GPUs automatically fall back to the existing EXL3 kernels.
+- `--prompt-int8` is an approximate prefill mode (same flag and precision envelope as upstream Basalt-Ada); omit `--prompt-int8` if you want exact FP16 prompt prefill.
+- Tested on Linux x86-64 (Debian 13, RTX 4060 Laptop 8 GB, CUDA 13); Windows builds are inherited from upstream Basalt-Ada and have not been separately benchmarked on this fork.
+
+---
+
+## Inherited from Basalt-Ada (`muse-exl3-ada`)
+
+Fork lineage: [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) -> [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) -> [Yash456k/Basalt-Ada](https://github.com/Yash456k/Basalt-Ada) (`v1.0.0`) -> **Basalt-Pulse**.
+
+**[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** pairs dense EXL3 weights, mixed-bitrate QGKV + SwiGLU CUDA fusion, and a 5-layer `439 MiB` DFlash-2 speculative drafter so the recommended single-file pack runs on an RTX 4060 Laptop (8 GB, 90 W, 16 GB RAM) with **0 MiB PCIe weight spill** at 4K, 5K, and 16K (`--kv int8`).
 
 ![Basalt-Ada v1.0.0 8 GB Benchmarks](docs/img/muse-8gb-v1-benchmark-card.png)
 
@@ -205,6 +288,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 ## Credits
 
 - **Upstream:** [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (`jesdga95`) and [contributors](https://github.com/jesdga95/basalt/graphs/contributors).
+- **Muse EXL3 8 GB fork:** [Yash456k/Basalt-Ada](https://github.com/Yash456k/Basalt-Ada) (`muse-exl3-ada` / `v1.0.0`), on which Basalt-Pulse is directly built.
 - **Basalt-Ada contributors:** [KurrynDev13](https://github.com/KurrynDev13), [BenjaminBilbro](https://github.com/BenjaminBilbro), [briancappello](https://github.com/briancappello), [dunkman](https://github.com/dunkman), [akodoreign](https://github.com/akodoreign), [damien1141](https://github.com/damien1141), [chenwenqing550-source](https://github.com/chenwenqing550-source), [yusrmuttaqien](https://github.com/yusrmuttaqien), [raph559](https://github.com/raph559), and [BrilZliaN](https://github.com/BrilZliaN).
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
