@@ -1,20 +1,6 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ada-lockup-dark.png"><img src="assets/basalt-ada-lockup-light.png" alt="Basalt-Ada" width="460"></picture></p>
+# Basalt-Ada (`muse-exl3-ada`)
 
-**Basalt-Ada** is the NVIDIA Ada Lovelace (`sm_89`) fork of [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0). It runs **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5** locally on Linux and Windows x64. The main GPU must be an Ada Lovelace card (RTX 40-series). Mixture-of-experts models can keep additional experts in system RAM or on peer GPUs (including `-DPEER_AMPERE=ON` for `sm_86` peers). The server speaks the OpenAI and Anthropic APIs.
-
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt-Ada web UI while a reply streams" width="720"></p>
-
-Fork issues and pull requests: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). Upstream project: [basaltllm.com](https://basaltllm.com) and [Discord](https://discord.gg/HMakYWw9G6).
-
-<p align="center">
-  <a href="https://github.com/sponsors/KurrynDev13"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/kurryndev13"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/RhymnoOrioque"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
-
-## Muse Glimmer 1.5 EXL3 on 8 GB VRAM
-
-**[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** runs Muse Glimmer 1.5 30B with the Ora 1.9 bpw target and an embedded DFlash-2 assistant. On an RTX 4060 Laptop GPU (8 GB, 90 W) with 16 GB system RAM, the recommended pack had **0 MiB PCIe weight spill** at 4K, 5K and 16K with INT8 KV.
+**[Basalt-Ada v1.0.0](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)** runs **Muse Glimmer 1.5 30B Dense** locally on a single **8 GB NVIDIA Ada Lovelace (`sm_89`) GPU** using dense EXL3 weights, mixed-bitrate QGKV + SwiGLU CUDA fusion, and a 5-layer `439 MiB` DFlash-2 speculative drafter. On an RTX 4060 Laptop GPU (8 GB, 90 W, 16 GB system RAM), the recommended single-file pack fits with **0 MiB PCIe weight spill** at 4K, 5K, and 16K (`--kv int8`).
 
 ![Basalt-Ada v1.0.0 8 GB Benchmarks](docs/img/muse-8gb-v1-benchmark-card.png)
 
@@ -23,9 +9,11 @@ Fork issues and pull requests: [KurrynDev13/Basalt-Ada](https://github.com/Kurry
 | **v1.0.0 · [Ora 1.9 bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-Ora-1.9bpw-Basalt) (recommended)** | 9.200 GiB | **112.96** | **44.78** | **162/164** | **153/164** |
 | v0.10.0 · [SC-QAD 1.93 bpw](https://huggingface.co/yash456k/Muse-Glimmer-1.5-30B-EXL3-1.93bpw-Basalt) | 9.661 GiB | 98.94 | 39.31 | 159/164 | 151/164 |
 
-Python and chat show weighted 4K decode rates across 12 prompts each, run twice with exact greedy decoding. On the smaller matched sets, v1.0.0 with DFlash-2 ran **8.03x** as fast as stock ExLlamaV3 1.7.6 on Python and **3.36x** as fast on chat with the same Ora weights.
+Python and chat show weighted 4K decode rates across 12 prompts each, run twice with exact greedy decoding. On the matched prompt sets on the same RTX 4060 Laptop and Ora weights, v1.0.0 with DFlash-2 ran **8.03x** as fast as stock ExLlamaV3 1.7.6 on Python (`117.8` vs `14.7 tok/s`, peak `168.5`) and **3.36x** as fast on chat (`46.8` vs `13.9 tok/s`).
 
-[Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [Muse branch](https://github.com/Yash456k/Basalt-Ada/tree/muse-exl3-ada)
+[Download, verify and serve Muse-Ora-1.9-Compact.basalt](docs/models/museglimmer-exl3.md#quick-start) · [Full benchmarks and engine comparison](docs/models/museglimmer-exl3.md#benchmarks) · [v1.0.0 Release](https://github.com/Yash456k/Basalt-Ada/releases/tag/v1.0.0)
+
+Built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) ([basaltllm.com](https://basaltllm.com)). Also supports **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, and **Mistral 5 Nano** locally on Linux and Windows x64 with OpenAI and Anthropic APIs.
 
 ## What Basalt-Ada Adds Over Upstream
 
